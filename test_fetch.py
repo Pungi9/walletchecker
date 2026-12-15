@@ -386,6 +386,35 @@ class NftHistoryTests(Base):
         gone = fetch.nft_gone(self.db, A)
         self.assertEqual([(g["token_id"], g["acq"]) for g in gone], [("4", "sold")])
 
+    def test_manual_price_overrides_free(self):
+        C = self.APES
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, C, 3)]
+        self.sync_moves(moves, [(3, 1)])
+        self.assertEqual(self.items()["3"]["acq"], "free")
+        item = self.items()["3"]
+        self.assertFalse(item["manual"])
+        tid = item["transfer_id"]
+        # kézi ár: vásárolt lesz, és a vételár az összegbe is bekerül
+        self.db.execute("INSERT INTO nft_flags VALUES (?, ?)", (tid, 150.0))
+        item = self.items()["3"]
+        self.assertEqual((item["acq"], item["usd"], item["manual"]), ("bought", 150.0, True))
+        self.assertEqual(item["money"], "kézi ár")
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertAlmostEqual(entry["paid_usd"], 150.0)
+        self.assertFalse(entry["paid_partial"])
+        # új frissítés után is megmarad, mert a jelölés a mozgáshoz tartozik
+        self.sync_moves(moves, [(3, 1)])
+        self.assertEqual(self.items()["3"]["acq"], "bought")
+        # ár nélküli jelölés: vásárolt, de a vételár ismeretlen
+        self.db.execute("UPDATE nft_flags SET usd=NULL WHERE transfer_id=?", (tid,))
+        item = self.items()["3"]
+        self.assertEqual((item["acq"], item["usd"], item["money"]), ("bought", None, None))
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertIsNone(entry["paid_usd"])
+        # törlés: újra az eredeti besorolás
+        self.db.execute("DELETE FROM nft_flags WHERE transfer_id=?", (tid,))
+        self.assertEqual(self.items()["3"]["acq"], "free")
+
     def test_erc1155_batch_and_fifo(self):
         C = self.APES
         moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, C, 0, batch=[(7, 2), (8, 1)]),

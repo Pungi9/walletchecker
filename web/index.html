@@ -546,13 +546,23 @@ function nftTotals(list) {
   </div>`;
 }
 
+// A „nem fizettem érte" jelölés átírása: ha az árat előre, másik címről fizetted ki.
+function nftPriceButtons(i) {
+  if (i.transfer_id == null) return '';
+  const set = (label) => `<button class="lbtn" data-act="nftprice" data-lot="${i.transfer_id}" data-v="set">${label}</button>`;
+  if (i.manual) {
+    return `<div>${set('Ár átírása')} <button class="lbtn" data-act="nftprice" data-lot="${i.transfer_id}" data-v="clear">Kézi jelölés törlése</button></div>`;
+  }
+  return i.acq === 'bought' ? '' : `<div>${set('Fizettem érte')}</div>`;
+}
+
 function nftRow(n) {
   const open = !!S.open[n.id];
   const items = n.items.map((i) => `
     <div class="nitem">
       <div>${esc(i.name || n.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.standard || '')}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
       <div class="num">${esc(day(i.time))}</div>
-      <div>${i.acq === 'free' ? `<span class="tag free">${ICON.gift()}Ingyenes</span>` : esc(NFT_ACQ[i.acq] || 'Eredet ismeretlen')}</div>
+      <div>${i.acq === 'free' ? `<span class="tag free">${ICON.gift()}Ingyenes</span>` : esc(NFT_ACQ[i.acq] || 'Eredet ismeretlen')}${i.manual ? ' <span class="s">(kézi)</span>' : ''}${nftPriceButtons(i)}</div>
       <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
     </div>`).join('');
   const detail = open ? `
@@ -653,6 +663,20 @@ app.addEventListener('click', async (event) => {
       const nft = S.data.nfts.find((n) => n.id === button.dataset.id);
       S.data = await api('/api/token-flag', { address: nft.wallet, chain: nft.chain, token: nft.contract,
         spam: value === '' ? null : value === '1' });
+    } else if (act === 'nftprice') {
+      let price = null, acq = 'bought';
+      if (value === 'clear') {
+        acq = null;
+      } else {
+        const answer = window.prompt('Mennyibe került ez az NFT dollárban? Ha üresen hagyod, csak „Vásárolt"-ra állítom, ár nélkül.', '');
+        if (answer === null) return;
+        const cleaned = answer.trim().replace(/^\$/, '').replace(',', '.');
+        if (cleaned) {
+          price = Number(cleaned);
+          if (!Number.isFinite(price) || price < 0) throw new Error('Az ár nem szám.');
+        }
+      }
+      S.data = await api('/api/nft-flag', { id: Number(button.dataset.lot), acq, usd: price });
     } else if (act === 'lot') {
       S.data = await api('/api/lot-flag', { id: Number(button.dataset.lot), acq: value || null });
     } else if (act === 'refresh') {

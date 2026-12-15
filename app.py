@@ -269,6 +269,22 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     db.execute("INSERT OR REPLACE INTO lot_flags VALUES (?, ?)", (data["id"], acq))
                 db.commit()
+            elif path == "/api/nft-flag":
+                # Kézi vételár egy NFT érkezéséhez (például másik címről előre kifizetett darab).
+                acq, price = data.get("acq"), data.get("usd")
+                row = db.execute("SELECT address FROM nft_transfers WHERE rowid=? AND direction='in'",
+                                 (data.get("id"),)).fetchone()
+                if not row or row[0] not in wallets or acq not in (None, "bought"):
+                    return self.send_json({"error": "ismeretlen tétel"}, 400)
+                if price is not None:
+                    if isinstance(price, bool) or not isinstance(price, (int, float)) \
+                            or not 0 <= price <= 1e9:
+                        return self.send_json({"error": "az ár nem megfelelő"}, 400)
+                if acq is None:
+                    db.execute("DELETE FROM nft_flags WHERE transfer_id=?", (data["id"],))
+                else:
+                    db.execute("INSERT OR REPLACE INTO nft_flags VALUES (?, ?)", (data["id"], price))
+                db.commit()
             else:
                 return self.send_json({"error": "nincs ilyen művelet"}, 404)
             self.send_json(build_state(db, config))

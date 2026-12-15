@@ -195,6 +195,10 @@ CREATE TABLE IF NOT EXISTS nft_market (
     checked_at TEXT,
     PRIMARY KEY (chain, contract)
 );
+CREATE TABLE IF NOT EXISTS nft_flags (
+    transfer_id INTEGER PRIMARY KEY,   -- az nft_transfers egy bejövő sora
+    usd REAL                           -- kézzel megadott vételár dollárban; NULL: vásárolt, ár nélkül
+);
 CREATE TABLE IF NOT EXISTS lot_flags (
     transfer_id INTEGER PRIMARY KEY,
     acq TEXT                 -- 'free' vagy 'bought': az érkezés kézi besorolása
@@ -974,24 +978,27 @@ def price_nfts(api, db, chains, wrapped):
 def nft_origin(moves, held):
     """A meglévő darabok eredete FIFO elven: a megmaradtak a legutóbbi érkezések.
 
-    moves: a token bejövő mozgásai, a legújabb elöl: (idő, acq, darab, pénz, usd).
+    moves: a token bejövő mozgásai, a legújabb elöl:
+    (idő, acq, darab, pénz, usd, mozgás azonosítója, kézi-e).
     """
     left, used = held, []
-    for time_, acq, amount, money, usd in moves:
+    for time_, acq, amount, money, usd, transfer_id, manual in moves:
         if left <= 0:
             break
         take = min(left, amount)
         left -= take
-        used.append((time_, acq, take / amount, money, usd))
+        used.append((time_, acq, take / amount, money, usd, transfer_id, manual))
     if not used:
-        return {"time": None, "acq": None, "money": None, "usd": None}
+        return {"time": None, "acq": None, "money": None, "usd": None,
+                "transfer_id": None, "manual": False}
     kinds = {u[1] for u in used}
     paid = [u for u in used if u[1] == "bought"]
     usd = None
     if left <= 0 and paid and all(u[4] is not None for u in paid):
         usd = sum(u[4] * u[2] for u in paid)
     return {"time": used[0][0], "acq": kinds.pop() if len(kinds) == 1 else "mixed",
-            "money": "; ".join(u[3] for u in paid if u[3]) or None, "usd": usd}
+            "money": "; ".join(u[3] for u in paid if u[3]) or None, "usd": usd,
+            "transfer_id": used[0][5], "manual": any(u[6] for u in used)}
 
 
 def nft_gone(db, address):
@@ -1155,11 +1162,18 @@ def nft_collections(db, address):
     """
     flags = {(c, t): spam for c, t, spam in db.execute(
         "SELECT chain, token_address, spam FROM token_flags WHERE address=?", (address,))}
+    manual = dict(db.execute("SELECT transfer_id, usd FROM nft_flags").fetchall())
     moves = {}
     for chain, contract, token_id, *move in db.execute(
-            "SELECT chain, contract, token_id, block_time, acq, amount, money, usd "
+            "SELECT chain, contract, token_id, block_time, acq, amount, money, usd, rowid "
             "FROM nft_transfers WHERE address=? AND direction='in' "
             "ORDER BY block_number DESC, rowid DESC", (address,)):
+        transfer_id = move[-1]
+        is_manual = transfer_id in manual
+        if is_manual:       # a kézi jelölés az erősebb: vásárolt, a megadott áron
+            price = manual[transfer_id]
+            move[1], move[3], move[4] = "bought", None if price is None else "kézi ár", price
+        move.append(is_manual)
         moves.setdefault((chain, contract, token_id), []).append(move)
     found = {}
     for chain, contract, token_id, standard, amount, collection, name, spam in db.execute(
