@@ -7,7 +7,9 @@ Azért készült, mert a tárcák és piacterek felülete időnként elrejt toke
 elfelejtett, kis értékű tételeket nehéz észrevenni. Ez a program semmit nem rejt el: a
 scam-gyanús tokeneket is megmutatja, csak külön listában.
 
-![A felület mintaadatokkal](docs/screenshot.png)
+![A tokenek lap mintaadatokkal](docs/screenshot.png)
+
+![Az NFT-k lap mintaadatokkal](docs/screenshot-nft.png)
 
 ## Mire jó
 
