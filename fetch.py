@@ -1165,6 +1165,24 @@ def nft_values(entry, market, swap_fee):
         entry["not_worth"] = net <= 0
 
 
+def nft_change(entry):
+    """A megvett darabok mostani floor értéke a vételárhoz képest (csak teljesen ismert vételnél).
+
+    A floor a legolcsóbb hirdetés, nem eladási ár, ezért ez tájékoztató érték.
+    """
+    entry.update(paid_now_usd=None, change_usd=None, change_pct=None)
+    paid = [i for i in entry["items"] if i["acq"] in ("bought", "mixed")]
+    if (not paid or entry["paid_partial"] or entry["paid_usd"] is None
+            or any(i["acq"] != "bought" for i in paid)
+            or entry["floor_usd"] is None or not entry["count"]):
+        return
+    now = entry["floor_usd"] / entry["count"] * sum(i["amount"] for i in paid)
+    entry["paid_now_usd"] = now
+    entry["change_usd"] = now - entry["paid_usd"]
+    if entry["paid_usd"] > 0:
+        entry["change_pct"] = entry["change_usd"] / entry["paid_usd"] * 100
+
+
 def nft_spam_reasons(names, alchemy, acqs, mass, nameless, market):
     """Egy NFT-kollekció scam-gyanújának okai (üres lista: nem gyanús).
 
@@ -1214,16 +1232,19 @@ def nft_collections(db, address):
         move.append(is_manual)
         moves.setdefault((chain, contract, token_id), []).append(move)
     found = {}
-    for chain, contract, token_id, standard, amount, collection, name, spam in db.execute(
-            "SELECT chain, contract, token_id, standard, amount, collection, name, spam "
+    for chain, contract, token_id, standard, amount, collection, name, spam, image in db.execute(
+            "SELECT chain, contract, token_id, standard, amount, collection, name, spam, image "
             "FROM nft_items WHERE address=?", (address,)):
         entry = found.setdefault((chain, contract), {
             "chain": chain, "contract": contract, "collection": collection,
-            "count": 0, "spam": False, "alchemy_spam": bool(spam), "items": []})
+            "count": 0, "spam": False, "alchemy_spam": bool(spam), "items": [], "image": None})
         entry["count"] += amount
+        image = image if isinstance(image, str) and image.startswith("https://") \
+            and len(image) <= 600 else None             # csak https-kép; ipfs://, data: nem
+        entry["image"] = entry["image"] or image
         entry["items"].append(dict(
             nft_origin(moves.get((chain, contract, token_id), []), amount),
-            token_id=token_id, name=name, standard=standard, amount=amount))
+            token_id=token_id, name=name, standard=standard, amount=amount, image=image))
 
     listed = {chain for chain, _ in found}
     listed.update(row[0] for row in db.execute(
@@ -1269,6 +1290,7 @@ def nft_collections(db, address):
         entry["paid_partial"] = len(known) < len(paid)
         entry["last_time"] = max((i["time"] for i in entry["items"] if i["time"]), default=None)
         nft_values(entry, market.get(key), swap_fees.get(key[0]))
+        nft_change(entry)
     return sorted(found.values(), key=lambda e: (e["chain"], e["collection"].lower()))
 
 

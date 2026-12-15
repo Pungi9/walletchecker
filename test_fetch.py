@@ -557,6 +557,42 @@ class NftScamTests(Base):
         self.assertEqual((e["spam"], e["spam_reason"]), (True, "kézzel megjelölve"))
 
 
+class NftViewTests(Base):
+    APES = "0x" + "ab" * 20
+
+    def test_images_and_floor_change(self):
+        api = FakeAlchemy(self.db)
+        api.nft_moves = {E: [move(200, "2024-02-01", "0xt2", ROUTER, A, self.APES, 1),
+                             move(400, "2024-04-01", "0xn1", STRANGER, A, self.APES, 2)]}
+        good = nft(self.APES, "1", "Apes")
+        good["image"] = {"thumbnailUrl": "https://cdn.example/1.png"}
+        bad = nft(self.APES, "2", "Apes")
+        bad["image"] = {"cachedUrl": "ipfs://Qm123"}
+        api.nft_pages = {E: [{"ownedNfts": [good, bad]}]}
+        run_quiet(fetch.run_sync, api, self.db, make_config(), make_args(),
+                  FakeOpenSea({"apes": (10, [])}))
+        entry = fetch.nft_collections(self.db, A)[0]
+        items = {i["token_id"]: i for i in entry["items"]}
+        self.assertEqual(items["1"]["image"], "https://cdn.example/1.png")
+        self.assertIsNone(items["2"]["image"])                  # csak https-kép kerül ki
+        self.assertEqual(entry["image"], "https://cdn.example/1.png")
+        # a megvett darab (1 db, 0,1 ETH = 200 $) mostani floor értéke: 10 USDC × 1 db
+        self.assertEqual(entry["paid_usd"], 200)
+        self.assertAlmostEqual(entry["paid_now_usd"], 10)
+        self.assertAlmostEqual(entry["change_usd"], -190)
+        self.assertAlmostEqual(entry["change_pct"], -95)
+
+    def test_no_change_without_full_purchase_data(self):
+        api = FakeAlchemy(self.db)
+        api.nft_moves = {E: [move(400, "2024-04-01", "0xn1", STRANGER, A, self.APES, 1)]}
+        api.nft_pages = {E: [{"ownedNfts": [nft(self.APES, "1", "Apes")]}]}
+        run_quiet(fetch.run_sync, api, self.db, make_config(), make_args(),
+                  FakeOpenSea({"apes": (10, [])}))
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertEqual((entry["change_usd"], entry["change_pct"], entry["paid_now_usd"]),
+                         (None, None, None))
+
+
 class NftMarketTests(Base):
     APES = "0x" + "ab" * 20
 

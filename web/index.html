@@ -77,6 +77,10 @@ h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
 .item.open .chev { transform: rotate(90deg); }
 .ico { flex: none; width: 36px; height: 36px; border-radius: 50%; background: #E3E8E5;
        display: flex; align-items: center; justify-content: center; font: 600 12px var(--mono); }
+.ico img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; display: block; }
+.thumb { width: 28px; height: 28px; border-radius: 6px; object-fit: cover; vertical-align: middle;
+         margin-right: 8px; background: #E3E8E5; }
+.chg.up { color: var(--pos); } .chg.down { color: var(--neg); }
 .ico.ghost { background: var(--flat-bg); border: 1px dashed #8A958F; color: var(--muted); }
 .names { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .names .top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
@@ -172,6 +176,13 @@ h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
   .npaid, .nfloor, .noffer { text-align: left; white-space: normal; align-self: start; }
   .nrow .npaid > span.s, .nrow .nfloor > span.s:first-child, .nrow .noffer > span.s:first-child { display: block; }
   .wrow, .wadd { grid-template-columns: 1fr; }
+}
+@media (max-width: 480px) {
+  .nrow { padding: 12px; column-gap: 8px; }
+  .nrow .npaid, .nrow .nfloor, .nrow .noffer { font-size: 13px; }
+  .nitem { grid-template-columns: 1fr; row-gap: 4px; }
+  .nitem > .r { text-align: left; }
+  .thumb { width: 24px; height: 24px; }
 }
 </style>
 </head>
@@ -531,6 +542,15 @@ const shortId = (id) => id.length > 14 ? id.slice(0, 6) + '…' + id.slice(-6) :
 
 const nftPrice = (coin, value, none) => coin == null ? '–' : coin === 0 ? `<span class="s">${none}</span>` : usd(value);
 
+function totalChange(list) {
+  const known = list.filter((n) => n.change_usd != null);
+  if (!known.length) return '';
+  const change = known.reduce((a, n) => a + n.change_usd, 0);
+  const paid = known.reduce((a, n) => a + n.paid_usd, 0);
+  const d = delta(change, paid > 0 ? change / paid * 100 : null);
+  return `<span>Floor a vételhez képest <b class="mono chg ${d.cls}">${d.label}${d.pct ? ' (' + d.pct + ')' : ''}</b></span>`;
+}
+
 function nftTotals(list) {
   const sum = (key) => {
     const known = list.filter((n) => n[key] != null);
@@ -541,7 +561,7 @@ function nftTotals(list) {
   return `<div class="bar ntotals">
     <span>Floor összesen <b class="mono">${sum('floor_usd')}</b></span>
     <span>Ajánlat összesen <b class="mono">${sum('offer_usd')}</b></span>
-    <span>Ajánlat díjak után <b class="mono">${sum('net_usd')}</b></span>
+    <span>Ajánlat díjak után <b class="mono">${sum('net_usd')}</b></span>${totalChange(list)}
     <span class="s">${checked ? 'OpenSea, legrégebbi adat: ' + esc(day(checked)) : ''}${partial ? ' · * nem minden kollekcióhoz van adat' : ''}</span>
   </div>`;
 }
@@ -556,11 +576,23 @@ function nftPriceButtons(i) {
   return i.acq === 'bought' ? '' : `<div>${set('Fizettem érte')}</div>`;
 }
 
+// Floor a vételárhoz képest, a megvett darabokra; tájékoztató érték, nem eladási ár.
+function nftChange(n) {
+  if (n.change_usd == null) return '';
+  const d = delta(n.change_usd, n.change_pct);
+  return `<div class="s chg ${d.cls}" title="a megvett darabok mostani floor értéke a vételárhoz képest">${d.label}${d.pct ? ' (' + d.pct + ')' : ''}</div>`;
+}
+
+// A bélyegkép csak nem gyanús NFT-nél töltődik be (a kép címét csak https-ről fogadjuk el).
+const nftImg = (src, cls, fallback) => src
+  ? `<img ${cls} src="${esc(src)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-i="${esc(fallback)}" onerror="this.replaceWith(document.createTextNode(this.dataset.i))">`
+  : esc(fallback);
+
 function nftRow(n) {
   const open = !!S.open[n.id];
   const items = n.items.map((i) => `
     <div class="nitem">
-      <div>${esc(i.name || n.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.standard || '')}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
+      <div>${!n.spam && i.image ? nftImg(i.image, 'class="thumb"', '') : ''}${esc(i.name || n.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.standard || '')}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
       <div class="num">${esc(day(i.time))}</div>
       <div>${i.acq === 'free' ? `<span class="tag free">${ICON.gift()}Ingyenes</span>` : esc(NFT_ACQ[i.acq] || 'Eredet ismeretlen')}${i.manual ? ' <span class="s">(kézi)</span>' : ''}${nftPriceButtons(i)}</div>
       <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
@@ -577,14 +609,14 @@ function nftRow(n) {
   <div class="item ${open ? 'open' : ''}">
     <div class="nrow">
       <button class="tok" data-act="toggle" data-id="${esc(n.id)}" aria-expanded="${open}">
-        ${ICON.chev()}<span class="ico ${n.spam ? 'ghost' : ''}">${esc(n.collection.slice(0, 2).toUpperCase())}</span>
+        ${ICON.chev()}<span class="ico ${n.spam ? 'ghost' : ''}">${nftImg(n.spam ? null : n.image, '', n.collection.slice(0, 2).toUpperCase())}</span>
         <span class="names"><span class="sym">${esc(n.collection)}</span>
         ${n.spam && n.spam_reason ? `<span class="s">${esc(n.spam_reason)}</span>` : ''}
         ${S.data.wallets.length > 1 ? `<span class="tags"><span class="tag plain">${esc(n.wallet_label)}</span></span>` : ''}</span>
       </button>
       <div><span class="net">${esc(n.chain_name)}</span></div>
       <div class="r num">${n.count} db</div>
-      <div class="r num npaid"><span class="s">vétel </span>${n.paid_usd == null ? '–' : usd(n.paid_usd) + (n.paid_partial ? ' +' : '')}<div class="s">${n.last_time ? esc(day(n.last_time)) : ''}</div></div>
+      <div class="r num npaid"><span class="s">vétel </span>${n.paid_usd == null ? '–' : usd(n.paid_usd) + (n.paid_partial ? ' +' : '')}<div class="s">${n.last_time ? esc(day(n.last_time)) : ''}</div>${nftChange(n)}</div>
       <div class="r num nfloor"><span class="s">floor </span>${nftPrice(n.floor, n.floor_usd, 'nincs hirdetés')}<div class="s">${n.floor ? esc(qty(n.floor) + ' ' + (n.floor_symbol || '')) : ''}</div></div>
       <div class="r num noffer"><span class="s">ajánlat </span>${nftPrice(n.offer, n.offer_usd, 'nincs')}<div class="s">${n.not_worth ? '<span class="tag spam">nem éri meg eladni</span>' : n.offer ? esc(qty(n.offer) + ' ' + (n.offer_symbol || '')) : ''}</div></div>
     </div>
