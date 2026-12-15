@@ -137,9 +137,22 @@ class FakeAlchemy(fetch.Alchemy):
         self.history_fails = history_fails
         self.symbol_now = symbol_now or SYMBOL_NOW
 
+    nft_pages = None    # {lánc: [lapok]}; ahol nincs megadva, az NFT API nem megy
+    nft_moves = None    # {lánc: [NFT-átutalások]}
+
     def _http(self, method, url, body=None):
         parsed = urllib.parse.urlparse(url)
         host, path = parsed.netloc, parsed.path.replace("/" + KEY, "")
+        if path.startswith("/nft/"):
+            network = host.split(".")[0]
+            query = dict(urllib.parse.parse_qsl(parsed.query))
+            self.calls.append((network, "nft"))
+            pages = (self.nft_pages or {}).get(network)
+            if pages is None or query["owner"] != A:
+                if pages is None:
+                    return 400, '{"error": {"message": "unsupported %s"}}' % KEY
+                return 200, {"ownedNfts": [], "totalCount": 0}
+            return 200, pages[int(query.get("pageKey", 0))]
         if host.endswith(".g.alchemy.com") and host != "api.g.alchemy.com":
             network = host.split(".")[0]
             self.calls.append((network, body["method"]))
@@ -199,6 +212,12 @@ class FakeAlchemy(fetch.Alchemy):
         if method == "alchemy_getTokenMetadata":
             meta = {"decimals": None, "symbol": "BLOOP", "name": "BLOOPS LAB", "logo": None}
             return {"jsonrpc": "2.0", "id": 1, "result": meta if params[0] == NFT1 else {}}
+        if method == "alchemy_getAssetTransfers" and "erc721" in params[0]["category"]:
+            p = params[0]
+            items = [t for t in (self.nft_moves or {}).get(network, [])
+                     if int(t["blockNum"], 16) >= int(p["fromBlock"], 16)
+                     and (t["to"] == p.get("toAddress") or t["from"] == p.get("fromAddress"))]
+            return {"jsonrpc": "2.0", "id": 1, "result": {"transfers": items}}
         if method == "alchemy_getAssetTransfers":
             if network not in TRANSFERS and network != "linea-mainnet":
                 return {"jsonrpc": "2.0", "id": 1,
@@ -276,6 +295,200 @@ class Base(unittest.TestCase):
 
     def token(self, symbol, address=A):
         return next(t for t in fetch.evaluate(self.db, address) if t["symbol"] == symbol)
+
+
+def nft(contract, token_id, collection, standard="ERC721", balance="1", spam=False):
+    return {"contract": {"address": contract, "isSpam": spam,
+                         "openSeaMetadata": {"collectionName": collection}},
+            "tokenId": token_id, "tokenType": standard, "balance": balance,
+            "name": "%s #%s" % (collection, token_id)}
+
+
+class NftTests(Base):
+    APES, JUNK = "0x" + "ab" * 20, "0x" + "cd" * 20
+
+    def sync_with(self, pages):
+        api = FakeAlchemy(self.db)
+        api.nft_pages = pages
+        _, out = run_quiet(fetch.run_sync, api, self.db, make_config(), make_args())
+        return out
+
+    def test_pages_erc1155_and_spam(self):
+        out = self.sync_with({E: [
+            {"ownedNfts": [nft(self.APES, "10", "Apes"), nft(self.APES, "9", "Apes")],
+             "pageKey": "1"},
+            {"ownedNfts": [nft(self.JUNK, "1", "Junk", "ERC1155", "7", True)]}]})
+        self.assertNotIn(KEY, out)
+        apes, junk = fetch.nft_collections(self.db, A)
+        self.assertEqual((apes["count"], apes["spam"]), (2, False))
+        self.assertEqual([i["token_id"] for i in apes["items"]], ["9", "10"])
+        self.assertEqual((junk["count"], junk["spam"]), (7, True))
+        # az NFT API sikeres volt: a régi, egyenlegből vett kollekció nem jelenik meg duplán
+        self.assertNotIn("BLOOP", [c["collection"] for c in (apes, junk)])
+
+    def test_manual_flag_wins(self):
+        self.sync_with({E: [{"ownedNfts": [nft(self.JUNK, "1", "Junk", spam=True)]}]})
+        self.db.execute("INSERT INTO token_flags (address, chain, token_address, spam) "
+                        "VALUES (?,?,?,0)", (A, E, self.JUNK))
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertEqual((entry["spam"], entry["spam_manual"]), (False, True))
+
+    def test_fallback_and_old_list_kept_on_error(self):
+        self.sync_with(None)                       # nincs NFT API: marad a darabszám
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertEqual((entry["collection"], entry["count"], entry["items"]), ("BLOOP", 5, []))
+        self.sync_with({E: [{"ownedNfts": [nft(self.APES, "1", "Apes")]}]})
+        self.sync_with(None)                       # átmeneti hiba: a lista megmarad
+        self.assertEqual([c["collection"] for c in fetch.nft_collections(self.db, A)], ["Apes"])
+
+
+def move(block, day, tx, frm, to, contract, token_id, batch=None):
+    item = tr(block, day, tx, frm, to, None, "erc1155" if batch else "erc721", contract, "APE")
+    item["uniqueId"] = "%s:log:%s" % (tx, contract)
+    item["erc721TokenId"] = None if batch else hex(token_id)
+    item["erc1155Metadata"] = None if not batch else [
+        {"tokenId": hex(i), "value": hex(n)} for i, n in batch]
+    return item
+
+
+class NftHistoryTests(Base):
+    APES = "0x" + "ab" * 20
+
+    def sync_moves(self, moves, held):
+        api = FakeAlchemy(self.db)
+        api.nft_moves = {E: moves}
+        api.nft_pages = {E: [{"ownedNfts": [
+            nft(self.APES, str(i), "Apes", balance=str(n)) for i, n in held]}]}
+        run_quiet(fetch.run_sync, api, self.db, make_config(), make_args())
+        return api
+
+    def items(self):
+        return {i["token_id"]: i for i in fetch.nft_collections(self.db, A)[0]["items"]}
+
+    def test_paid_free_and_sold(self):
+        C = self.APES
+        self.sync_moves([
+            # 0xt2: ebben a tranzakcióban 0,1 ETH ment ki (lásd TRANSFERS), a nap árfolyama 2000 $
+            move(200, "2024-02-01", "0xt2", ROUTER, A, C, 1),
+            move(200, "2024-02-01", "0xt2", ROUTER, A, C, 2),
+            move(400, "2024-04-01", "0xn1", STRANGER, A, C, 3),
+            # 0xt93: CR ment ki és 0,0009 ETH jött be: ez eladás
+            move(930, "2024-09-25", "0xt93", A, STRANGER, C, 4),
+        ], [(1, 1), (2, 1), (3, 1)])
+        items = self.items()
+        self.assertEqual(items["1"]["acq"], "bought")
+        self.assertEqual(items["1"]["money"], "0,05 ETH")
+        self.assertAlmostEqual(items["1"]["usd"], 100)          # a 200 $ két darabra oszlik
+        self.assertEqual((items["3"]["acq"], items["3"]["usd"]), ("free", None))
+        self.assertEqual(items["3"]["time"][:10], "2024-04-01")
+        entry = fetch.nft_collections(self.db, A)[0]
+        self.assertAlmostEqual(entry["paid_usd"], 200)
+        gone = fetch.nft_gone(self.db, A)
+        self.assertEqual([(g["token_id"], g["acq"]) for g in gone], [("4", "sold")])
+
+    def test_erc1155_batch_and_fifo(self):
+        C = self.APES
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, C, 0, batch=[(7, 2), (8, 1)]),
+                 move(200, "2024-02-01", "0xt2", ROUTER, A, C, 0, batch=[(7, 1)])]
+        self.sync_moves(moves, [(7, 2), (8, 1)])
+        items = self.items()
+        self.assertEqual(items["7"]["acq"], "free")             # a 2 meglévő a legutóbbi érkezés
+        self.assertEqual(items["8"]["acq"], "free")
+        self.sync_moves(moves, [(7, 3), (8, 1)])
+        self.assertEqual(self.items()["7"]["acq"], "mixed")
+
+    def test_own_wallet_and_second_run_starts_after_head(self):
+        C = self.APES
+        api = self.sync_moves([move(400, "2024-04-01", "0xn1", B, A, C, 1)], [(1, 1)])
+        self.assertEqual(self.items()["1"]["acq"], "internal")
+        self.sync_moves([], [(1, 1)])
+        self.assertEqual(self.items()["1"]["acq"], "internal")
+        last = self.db.execute("SELECT last_block FROM nft_history WHERE address=? AND chain=?",
+                               (A, E)).fetchone()[0]
+        self.assertEqual(last, HEAD)
+
+
+class FakeOpenSea(fetch.OpenSea):
+    """slug → (floor, ajánlatok); a díj mindig 1% kötelező + 5% nem kötelező."""
+
+    def __init__(self, markets, status=200):
+        super().__init__("opensea-teszt-kulcs", pause=0)
+        self.markets, self.status, self.calls = markets, status, []
+
+    def _http(self, url):
+        path = url[len(fetch.OPENSEA_URL):]
+        self.calls.append(path)
+        if self.status != 200:
+            return self.status, None
+        if path == "/chains":
+            return 200, {"chains": [{"chain": "ethereum"}]}
+        parts = path.split("?")[0].split("/")
+        if parts[1] == "chain":
+            return 200, {"collection": "apes"} if "apes" in self.markets else {}
+        floor, offers = self.markets["apes"]
+        if parts[-1] == "stats":
+            return 200, {"total": {"floor_price": floor, "floor_price_symbol": "USDC" if floor else ""}}
+        if parts[-1] == "offer_aggregates":
+            return 200, {"offer_aggregates": [
+                {"offer_price": {"token_unit": p, "symbol": "WETH", "usd_price": str(p * 2000)}}
+                for p in offers[:1]]}
+        return 200, {"fees": [{"fee": 1.0, "required": True}, {"fee": 5.0, "required": False}]}
+
+
+class NftMarketTests(Base):
+    APES = "0x" + "ab" * 20
+
+    def run_with(self, opensea, held=((1, 1), (2, 1))):
+        api = FakeAlchemy(self.db)
+        api.nft_pages = {E: [{"ownedNfts": [
+            nft(self.APES, str(i), "Apes", balance=str(n)) for i, n in held]}]}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fetch.run_sync(api, self.db, make_config(), make_args(), opensea)
+        return out.getvalue()
+
+    def entry(self):
+        return fetch.nft_collections(self.db, A)[0]
+
+    def test_floor_offer_and_net(self):
+        opensea = FakeOpenSea({"apes": (30, [0.01])})
+        out = self.run_with(opensea)
+        e = self.entry()
+        self.assertEqual((e["floor"], e["floor_usd"], e["offer_usd"], e["fee_pct"]), (30, 60, 40, 1.0))
+        gas = self.db.execute("SELECT fee_usd FROM chain_info WHERE chain=?", (E,)).fetchone()[0]
+        expected = 40 * 0.99 - gas * fetch.NFT_SELL_GAS / fetch.SWAP_GAS * 2
+        self.assertAlmostEqual(e["net_usd"], max(expected, 0))
+        self.assertEqual(e["not_worth"], expected <= 0)
+        self.assertNotIn(opensea.api_key, out)
+        # a kollekciót és a díjat nem kérdezi le újra
+        again = FakeOpenSea({"apes": (30, [0.01])})
+        self.run_with(again)
+        self.assertEqual(len(again.calls), 3)
+
+    def test_no_listing_no_offer(self):
+        self.run_with(FakeOpenSea({"apes": (0, [])}))
+        e = self.entry()
+        self.assertEqual((e["floor"], e["floor_usd"], e["offer"], e["offer_usd"]), (0, 0, 0, 0))
+        self.assertIsNone(e["net_usd"])
+
+    def test_bad_key_and_outage_keep_old_data(self):
+        self.run_with(FakeOpenSea({"apes": (30, [0.01])}))
+        out = self.run_with(FakeOpenSea({}, status=401))
+        self.assertIn("nem fogadta el", out)
+        self.run_with(FakeOpenSea({}, status=500))
+        self.assertEqual(self.entry()["floor_usd"], 60)
+
+    def test_without_key(self):
+        self.assertIn("OPENSEA_API_KEY", self.run_with(None))
+        self.assertIsNone(self.entry()["floor"])
+
+    def test_spam_is_not_queried(self):
+        self.run_with(None)
+        self.db.execute("INSERT INTO token_flags (address, chain, token_address, spam) VALUES (?,?,?,1)",
+                        (A, E, self.APES))
+        opensea = FakeOpenSea({"apes": (30, [0.01])})
+        self.run_with(opensea)
+        self.assertEqual(opensea.calls, [])
 
 
 class FetchTests(Base):

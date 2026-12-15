@@ -132,6 +132,12 @@ h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
 .srow { display: grid; column-gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line2);
         grid-template-columns: minmax(240px, 2fr) 104px 112px minmax(104px, 1fr) minmax(260px, 2.4fr) 170px; }
 .srow.h { padding: 10px 16px; border-bottom: 1px solid var(--line); border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+.nrow { display: grid; column-gap: 12px; align-items: center; padding: 12px 16px;
+        grid-template-columns: minmax(0, 1fr) auto 60px 120px 140px 160px; }
+.npaid, .nfloor, .noffer { white-space: nowrap; }
+.ntotals { display: flex; flex-wrap: wrap; gap: 6px 24px; align-items: baseline; }
+.nitem { display: grid; column-gap: 12px; align-items: center;
+         grid-template-columns: minmax(0, 1fr) 110px 120px 190px; font-size: 14px; overflow-wrap: anywhere; }
 .reasons { display: flex; flex-wrap: wrap; gap: 6px; }
 .right { display: flex; justify-content: flex-end; }
 .loading { padding: 60px 16px; text-align: center; color: var(--muted); }
@@ -158,6 +164,13 @@ h1 { margin: 0; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
   .c-change { flex-direction: column; align-items: flex-start; }
   .srow > .right { justify-content: flex-start; }
   .detail { padding-left: 16px; }
+  .nitem { grid-template-columns: 1fr auto; }
+  .nrow { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 8px; }
+  .nrow > :first-child { grid-column: 1 / -1; }
+  .nrow > :nth-child(2) { grid-column: 1 / 3; }
+  .nrow > :nth-child(3) { grid-column: 3; }
+  .npaid, .nfloor, .noffer { text-align: left; white-space: normal; align-self: start; }
+  .nrow .npaid > span.s, .nrow .nfloor > span.s:first-child, .nrow .noffer > span.s:first-child { display: block; }
   .wrow, .wadd { grid-template-columns: 1fr; }
 }
 </style>
@@ -248,7 +261,7 @@ function watchRefresh() {
 
 function groups() {
   const all = S.data.tokens.filter((t) => S.wallet === 'all' || t.wallet === S.wallet);
-  const nfts = all.filter((t) => t.nft);
+  const nfts = (S.data.nfts || []).filter((n) => S.wallet === 'all' || n.wallet === S.wallet);
   const spam = all.filter((t) => t.spam && !t.nft);
   const rest = all.filter((t) => !t.spam && !t.nft);
   const crumbs = rest.filter((t) => t.leftover && (t.value || 0) < 0.01);
@@ -512,18 +525,83 @@ function scamTab(g) {
   <div class="below">Ezek a tételek nem számítanak bele a fenti összegekbe.</div>`;
 }
 
-function nftTab(g) {
-  const rows = g.nfts.map((t) => `
-  <div class="srow" style="grid-template-columns: minmax(240px, 2fr) 140px 1fr">
-    <div class="who" style="display: flex; align-items: center; gap: 10px; min-width: 0">
-      <span class="ico">${esc(t.symbol.slice(0, 2).toUpperCase())}</span>
-      <span class="names"><span class="sym">${esc(t.symbol)}</span><span class="nm">${esc(t.name)}</span></span>
+const NFT_ACQ = { bought: 'Vásárolt', swap: 'Csere', internal: 'Saját címről', mixed: 'Vegyes',
+                  sold: 'Eladva', sent: 'Elküldve' };
+const shortId = (id) => id.length > 14 ? id.slice(0, 6) + '…' + id.slice(-6) : id;
+
+const nftPrice = (coin, value, none) => coin == null ? '–' : coin === 0 ? `<span class="s">${none}</span>` : usd(value);
+
+function nftTotals(list) {
+  const sum = (key) => {
+    const known = list.filter((n) => n[key] != null);
+    return known.length ? usd(known.reduce((a, n) => a + n[key], 0)) + (known.length < list.length ? ' *' : '') : '–';
+  };
+  const partial = list.some((n) => n.floor_usd == null || n.offer_usd == null);
+  const checked = list.map((n) => n.checked_at).filter(Boolean).sort()[0];
+  return `<div class="bar ntotals">
+    <span>Floor összesen <b class="mono">${sum('floor_usd')}</b></span>
+    <span>Ajánlat összesen <b class="mono">${sum('offer_usd')}</b></span>
+    <span>Ajánlat díjak után <b class="mono">${sum('net_usd')}</b></span>
+    <span class="s">${checked ? 'OpenSea, legrégebbi adat: ' + esc(day(checked)) : ''}${partial ? ' · * nem minden kollekcióhoz van adat' : ''}</span>
+  </div>`;
+}
+
+function nftRow(n) {
+  const open = !!S.open[n.id];
+  const items = n.items.map((i) => `
+    <div class="nitem">
+      <div>${esc(i.name || n.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.standard || '')}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
+      <div class="num">${esc(day(i.time))}</div>
+      <div>${i.acq === 'free' ? `<span class="tag free">${ICON.gift()}Ingyenes</span>` : esc(NFT_ACQ[i.acq] || 'Eredet ismeretlen')}</div>
+      <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
+    </div>`).join('');
+  const detail = open ? `
+    <div class="detail">${items || '<div class="s">Ezen a láncon csak a darabszám ismert.</div>'}
+      <div class="foot"><div class="meta"><span>Szerződés: <span class="mono">${esc(n.contract)}</span></span></div>
+        <div class="actions">
+          ${n.spam_manual ? `<button class="btn small" data-act="nftspam" data-id="${esc(n.id)}" data-v="">Kézi jelölés törlése</button>` : ''}
+          <button class="btn small ${n.spam ? '' : 'danger'}" data-act="nftspam" data-id="${esc(n.id)}" data-v="${n.spam ? '0' : '1'}">${n.spam ? 'Nem scam' : 'Scam-nek jelölöm'}</button>
+        </div></div>
+    </div>` : '';
+  return `
+  <div class="item ${open ? 'open' : ''}">
+    <div class="nrow">
+      <button class="tok" data-act="toggle" data-id="${esc(n.id)}" aria-expanded="${open}">
+        ${ICON.chev()}<span class="ico ${n.spam ? 'ghost' : ''}">${esc(n.collection.slice(0, 2).toUpperCase())}</span>
+        <span class="names"><span class="sym">${esc(n.collection)}</span>
+        ${S.data.wallets.length > 1 ? `<span class="tags"><span class="tag plain">${esc(n.wallet_label)}</span></span>` : ''}</span>
+      </button>
+      <div><span class="net">${esc(n.chain_name)}</span></div>
+      <div class="r num">${n.count} db</div>
+      <div class="r num npaid"><span class="s">vétel </span>${n.paid_usd == null ? '–' : usd(n.paid_usd) + (n.paid_partial ? ' +' : '')}<div class="s">${n.last_time ? esc(day(n.last_time)) : ''}</div></div>
+      <div class="r num nfloor"><span class="s">floor </span>${nftPrice(n.floor, n.floor_usd, 'nincs hirdetés')}<div class="s">${n.floor ? esc(qty(n.floor) + ' ' + (n.floor_symbol || '')) : ''}</div></div>
+      <div class="r num noffer"><span class="s">ajánlat </span>${nftPrice(n.offer, n.offer_usd, 'nincs')}<div class="s">${n.not_worth ? '<span class="tag spam">nem éri meg eladni</span>' : n.offer ? esc(qty(n.offer) + ' ' + (n.offer_symbol || '')) : ''}</div></div>
     </div>
-    <div data-l="Lánc"><span class="net">${esc(t.chain_name)}</span></div>
-    <div class="num" data-l="Darab">${Math.round(t.amount)} db</div>
-  </div>`).join('');
-  return `${rows || '<div class="empty">Nincs NFT ezen a címen.</div>'}
-  <div class="below">Az NFT-knél egyelőre csak a kollekció és a darabszám látszik, érték nem.</div>`;
+    ${detail}
+  </div>`;
+}
+
+function nftTab(g) {
+  const wallets = S.data.wallets.length > 1 ? `
+    <div class="filters"><div class="group"><span class="lbl">Tárca</span>${chip('wallet', 'all', 'Mind', S.wallet)}
+      ${S.data.wallets.map((w) => chip('wallet', w.address, w.label, S.wallet)).join('')}</div></div>` : '';
+  const normal = g.nfts.filter((n) => !n.spam), spam = g.nfts.filter((n) => n.spam);
+  const hidden = spam.length ? `
+    <div class="bar"><button class="btn small" data-act="toggle" data-id="nft-spam" aria-expanded="${!!S.open['nft-spam']}">${S.open['nft-spam'] ? 'Gyanús NFT-k elrejtése' : 'Gyanús NFT-k mutatása'} (${spam.length})</button></div>
+    ${S.open['nft-spam'] ? spam.map(nftRow).join('') : ''}` : '';
+  const gone = (S.data.nfts_gone || []).filter((n) => S.wallet === 'all' || n.wallet === S.wallet);
+  const left = gone.length ? `
+    <div class="bar"><button class="btn small" data-act="toggle" data-id="nft-gone" aria-expanded="${!!S.open['nft-gone']}">${S.open['nft-gone'] ? 'Kikerült NFT-k elrejtése' : 'Eladott és elküldött NFT-k'} (${gone.length})</button></div>
+    ${S.open['nft-gone'] ? '<div class="detail">' + gone.map((i) => `
+    <div class="nitem">
+      <div>${esc(i.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.chain_name)}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
+      <div class="num">${esc(day(i.time))}</div>
+      <div>${esc(NFT_ACQ[i.acq] || '')}</div>
+      <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
+    </div>`).join('') + '</div>' : ''}` : '';
+  const hint = S.data.has_opensea_key ? '' : '<div class="bar">A floor árhoz és az ajánlathoz írj <span class="mono">OPENSEA_API_KEY</span> sort a <span class="mono">.env</span> fájlba, majd indítsd újra a programot.</div>';
+  return `${wallets}${hint}${normal.length ? nftTotals(normal) : ''}${normal.map(nftRow).join('') || '<div class="empty">Nincs NFT.</div>'}${hidden}${left}
+  <div class="below">A floor a legolcsóbb hirdetés, nem eladási ár. Az „ajánlat díjak után” a legjobb kollekciós ajánlatból a kötelező díjat és a becsült gázt vonja le. A vételárban a tranzakciós díj nincs benne.</div>`;
 }
 
 function render() {
@@ -538,7 +616,7 @@ function render() {
   let body;
   if (!d.wallets.length) {
     body = '<div class="empty">Add meg az első címedet fent, a Figyelt címek részben.</div>';
-  } else if (!d.tokens.length) {
+  } else if (!d.tokens.length && !(d.nfts || []).length) {
     body = '<div class="empty">Még nincs adat. Kattints a Frissítés gombra: az első letöltés pár percig tarthat.</div>';
   } else {
     body = S.tab === 'scam' ? scamTab(g) : S.tab === 'nft' ? nftTab(g) : tokensTab(g);
@@ -549,7 +627,7 @@ function render() {
     ${S.panel ? walletsHtml() : ''}
     ${tilesHtml(g.rest)}
     <div class="panel">
-      <div class="bar">${tab('tokens', 'Tokenek', g.normal.length)}${tab('scam', 'Scam-gyanús', g.spam.length)}${tab('nft', 'NFT-k', g.nfts.length)}</div>
+      <div class="bar">${tab('tokens', 'Tokenek', g.normal.length)}${tab('scam', 'Scam-gyanús', g.spam.length)}${tab('nft', 'NFT-k', g.nfts.filter((n) => !n.spam).length)}</div>
       ${body}
     </div>
   </div>`;
@@ -570,6 +648,10 @@ app.addEventListener('click', async (event) => {
       S.data = await api('/api/watch', { address: token.wallet, chain: token.chain, token: token.token, on: !token.watch });
     } else if (act === 'spam' && token) {
       S.data = await api('/api/token-flag', { address: token.wallet, chain: token.chain, token: token.token,
+        spam: value === '' ? null : value === '1' });
+    } else if (act === 'nftspam') {
+      const nft = S.data.nfts.find((n) => n.id === button.dataset.id);
+      S.data = await api('/api/token-flag', { address: nft.wallet, chain: nft.chain, token: nft.contract,
         spam: value === '' ? null : value === '1' });
     } else if (act === 'lot') {
       S.data = await api('/api/lot-flag', { id: Number(button.dataset.lot), acq: value || null });

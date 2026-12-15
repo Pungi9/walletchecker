@@ -70,8 +70,15 @@ def token_json(label, address, token, names):
 def build_state(db, config):
     names = {slug: name for slug, name, _ in config["chains"]}
     fees = dict(db.execute("SELECT chain, fee_usd FROM chain_info").fetchall())
-    tokens = []
+    tokens, nfts, gone = [], [], []
     for label, address in config["wallets"]:
+        for entry in fetch.nft_gone(db, address):
+            gone.append(dict(entry, wallet=address, wallet_label=label,
+                             chain_name=names.get(entry["chain"], entry["chain"])))
+        for entry in fetch.nft_collections(db, address):
+            nfts.append(dict(entry, wallet=address, wallet_label=label,
+                             chain_name=names.get(entry["chain"], entry["chain"]),
+                             id="nft|%s|%s|%s" % (address, entry["chain"], entry["contract"])))
         for token in fetch.evaluate(db, address):
             tokens.append(token_json(label, address, token, names))
     last_sync = db.execute("SELECT MAX(updated_at) FROM balances").fetchone()[0]
@@ -85,8 +92,11 @@ def build_state(db, config):
         "chains": [{"slug": slug, "name": name, "symbol": symbol, "fee": fees.get(slug)}
                    for slug, name, symbol in config["chains"]],
         "tokens": tokens,
+        "nfts": nfts,
+        "nfts_gone": gone,
         "usage": {"used": used[0] if used else 0, "limit": config["monthly_cu"]},
         "has_key": fetch.get_api_key() is not None,
+        "has_opensea_key": fetch.get_opensea_client() is not None,
         "refresh": dict(REFRESH),
     }
 
@@ -119,7 +129,7 @@ def refresh_job(config_path, db_path):
             else:
                 api = fetch.Alchemy(api_key, db, config["monthly_cu"])
                 args = argparse.Namespace(chains=None, only_balances=False)
-                code = fetch.run_sync(api, db, config, args)
+                code = fetch.run_sync(api, db, config, args, fetch.get_opensea_client())
             db.close()
         except (Exception, SystemExit) as error:  # a szerver ne álljon le egy hibától
             print("Hiba a frissítés közben: %s" % error)

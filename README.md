@@ -123,7 +123,13 @@ felvehetsz újat az Alchemy hálózatnevével.
 - Részleges eladásnál a legrégebbi tételt tekinti eladottnak (FIFO).
 - A tranzakciós díjakat nem látja külön: a lánc saját coinjánál az egyenleghez igazítja a
   tételeket.
-- NFT-knél csak a darabszámot mutatja, értéket nem.
+- NFT-knél a mostani érték az OpenSea-ről jön (nem kötelező `OPENSEA_API_KEY` a `.env`-ben).
+  A floor csak a legolcsóbb hirdetés, nem eladási ár; az ajánlat a legjobb kollekciós ajánlat
+  (az egyedi darabra tett ajánlat nincs benne). ERC-1155-nél a kollekció ára minden token ID-ra
+  ugyanaz, ami félrevezető lehet. Az „eladás után” összeg a kötelező díjat és a becsült gázt vonja le.
+- NFT-knél a vételárban nincs benne a tranzakciós díj; ha egy
+  tranzakcióban több NFT mozgott, az összeg darabszám szerint oszlik el. Eladásnál a szerződésen
+  belül kapott coin csak az Ethereumon, a Base-en és a Polygonon látszik.
 - A figyelő (csengő) egyelőre csak megjelöl, értesítést nem küld.
 
 Az értékek és díjak becslések, nem pénzügyi tanács. Eladás előtt mindig ellenőrizd az

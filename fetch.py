@@ -28,21 +28,31 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.6"
+VERSION = "0.9"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Becsült költség compute unitban (CU). A pontos fogyasztást az Alchemy
 # dashboard mutatja; ez csak arra való, hogy egy hiba ne égesse el a keretet.
-CU = {"rpc": 20, "transfers": 120, "portfolio": 400, "prices": 40}
+CU = {"rpc": 20, "transfers": 120, "portfolio": 400, "prices": 40, "nft": 500}
 
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 PRIVATE_KEY_RE = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 LABEL_BAD = re.compile(r"[=\[\]#;\r\n]")
 MAX_WALLETS = 5
+NFT_MAX_PAGES = 50          # lapozási korlát: láncenként és címenként 5000 NFT
 PORTFOLIO_NETWORKS = 5      # az Alchemy ennyi hálózatot enged címenként egy kérésben
 PRICE_WINDOW_DAYS = 300     # napi felbontású ártörténetet legfeljebb ekkora ablakban kérünk
 DEX_BATCH = 30              # a DexScreener ennyi címet enged egy kérésben
 SWAP_GAS = 180000           # egy átlagos DEX-csere gázigénye a díjbecsléshez
+NFT_SELL_GAS = 250000       # egy NFT-ajánlat elfogadásának gázigénye (becslés)
+OPENSEA_URL = "https://api.opensea.io/api/v2"
+# Alchemy hálózatnév → az OpenSea lehetséges láncnevei; a /chains válasza dönti el, melyik él.
+OPENSEA_CHAINS = {
+    "eth-mainnet": ("ethereum",), "base-mainnet": ("base",), "arb-mainnet": ("arbitrum",),
+    "opt-mainnet": ("optimism",), "polygon-mainnet": ("polygon", "matic"),
+    "bnb-mainnet": ("bsc", "bnb"), "avax-mainnet": ("avalanche",), "monad-mainnet": ("monad",),
+    "linea-mainnet": ("linea",), "gnosis-mainnet": ("gnosis",), "robinhood-mainnet": ("robinhood",),
+}
 # A szerződésen belüli (internal) natív mozgásokat az Alchemy csak ezeken a láncokon adja.
 INTERNAL_OK = {"eth-mainnet", "polygon-mainnet", "base-mainnet"}
 
@@ -137,6 +147,53 @@ CREATE TABLE IF NOT EXISTS token_flags (
     spam INTEGER,            -- 1: scam, 0: nem scam, NULL: a program döntsön
     watch INTEGER,           -- 1: figyelő bekapcsolva
     PRIMARY KEY (address, chain, token_address)
+);
+CREATE TABLE IF NOT EXISTS nft_items (
+    address TEXT, chain TEXT, contract TEXT, token_id TEXT,
+    standard TEXT,           -- ERC721 vagy ERC1155
+    amount INTEGER,
+    collection TEXT, name TEXT,
+    image TEXT,              -- bélyegkép címe (egyelőre nem jelenik meg)
+    spam INTEGER,            -- az Alchemy jelzése
+    updated_at TEXT,
+    PRIMARY KEY (address, chain, contract, token_id)
+);
+CREATE TABLE IF NOT EXISTS nft_sync (
+    address TEXT, chain TEXT,
+    ok INTEGER,              -- 1: az NFT-lista lekérhető volt
+    note TEXT,
+    checked_at TEXT,
+    PRIMARY KEY (address, chain)
+);
+CREATE TABLE IF NOT EXISTS nft_transfers (
+    address TEXT, chain TEXT, tx_hash TEXT, log_key TEXT,
+    block_number INTEGER, block_time TEXT,
+    contract TEXT, token_id TEXT, symbol TEXT,
+    direction TEXT,          -- 'in' vagy 'out'
+    amount INTEGER,
+    counterparty TEXT,
+    acq TEXT,                -- be: bought, free, swap, internal; ki: sold, sent, internal
+    money TEXT,              -- amit érte fizettem, illetve kaptam, például "120 MON"
+    usd REAL,                -- ugyanez dollárban, az aznapi árfolyamon
+    UNIQUE (address, chain, log_key, token_id, direction)
+);
+CREATE TABLE IF NOT EXISTS nft_history (
+    address TEXT, chain TEXT,
+    last_block INTEGER,      -- az NFT-mozgások saját jelölője, a tokenekétől független
+    ok INTEGER,
+    note TEXT,
+    PRIMARY KEY (address, chain)
+);
+CREATE TABLE IF NOT EXISTS nft_market (
+    chain TEXT, contract TEXT,
+    slug TEXT,               -- a kollekció neve az OpenSea-n
+    floor REAL,              -- legolcsóbb eladási hirdetés; 0: nincs hirdetés, NULL: nincs adat
+    floor_symbol TEXT, floor_usd REAL,
+    offer REAL,              -- legjobb kollekciós ajánlat; 0: nincs ajánlat, NULL: nincs adat
+    offer_symbol TEXT, offer_usd REAL,
+    fee_pct REAL,            -- eladáskor kötelezően levont díj, százalék
+    checked_at TEXT,
+    PRIMARY KEY (chain, contract)
 );
 CREATE TABLE IF NOT EXISTS lot_flags (
     transfer_id INTEGER PRIMARY KEY,
@@ -458,6 +515,18 @@ class Alchemy:
         url = "https://api.g.alchemy.com/data/v1/%s/assets/tokens/by-address" % self.api_key
         return self._call("portfolio", "POST", url, body)
 
+    def nfts_for_owner(self, network, owner, page_key=None):
+        # A spam-szűrő paraméterek fizetős csomagot igényelnek, ezért nem küldünk ilyet.
+        query = {"owner": owner, "withMetadata": "true", "pageSize": 100}
+        if page_key:
+            query["pageKey"] = page_key
+        url = "https://%s.g.alchemy.com/nft/v3/%s/getNFTsForOwner?%s" % (
+            network, self.api_key, urllib.parse.urlencode(query))
+        data = self._call("nft", "GET", url)
+        if not isinstance(data, dict):
+            raise ApiError(400, data)
+        return data
+
     def price_by_symbol(self, symbol):
         url = "https://api.g.alchemy.com/prices/v1/%s/tokens/by-symbol?%s" % (
             self.api_key, urllib.parse.urlencode({"symbols": symbol}))
@@ -702,6 +771,440 @@ def fill_symbols(db, address):
 
 
 # --------------------------------------------------------------------------
+# NFT-k
+# --------------------------------------------------------------------------
+
+def nft_row(item):
+    """A getNFTsForOwner egy tételéből tárolandó sor; ha hiányos, None."""
+    contract = item.get("contract") or {}
+    address = (contract.get("address") or "").lower()
+    token_id = item.get("tokenId")
+    if not address or token_id is None:
+        return None
+    meta = contract.get("openSeaMetadata") or {}
+    image = item.get("image") or {}
+    return {
+        "contract": address, "token_id": str(token_id),
+        "standard": item.get("tokenType") or contract.get("tokenType"),
+        "amount": hex_int(item.get("balance")) or 1,
+        "collection": meta.get("collectionName") or contract.get("name") or short(address),
+        "name": item.get("name") or "",
+        "image": image.get("thumbnailUrl") or image.get("cachedUrl"),
+        "spam": int(str(contract.get("isSpam")).lower() == "true"),
+    }
+
+
+def sync_nfts(api, db, address, chain):
+    """Egy cím NFT-i egy láncon. Visszaad: darabszám, vagy None, ha nem kérhető le.
+
+    A régi listát csak teljes, sikeres lekérés cseréli le.
+    """
+    def remember(ok, note):
+        db.execute("INSERT OR REPLACE INTO nft_sync VALUES (?,?,?,?,?)",
+                   (address, chain, ok, note, iso(utc_now())))
+        db.commit()
+
+    rows, page, note = [], None, None
+    try:
+        for _ in range(NFT_MAX_PAGES):
+            data = api.nfts_for_owner(chain, address, page)
+            rows.extend(filter(None, (nft_row(i) for i in data.get("ownedNfts") or [])))
+            page = data.get("pageKey")
+            if not page:
+                break
+        else:
+            note = "a lista csonka: több mint %d NFT" % (NFT_MAX_PAGES * 100)
+    except ApiError as error:
+        if error.fatal:
+            raise
+        remember(0, api.safe(error))
+        return None
+
+    now = iso(utc_now())
+    db.execute("DELETE FROM nft_items WHERE address=? AND chain=?", (address, chain))
+    db.executemany(
+        "INSERT OR REPLACE INTO nft_items VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        [(address, chain, r["contract"], r["token_id"], r["standard"], r["amount"],
+          r["collection"], r["name"], r["image"], r["spam"], now) for r in rows])
+    remember(1, note)
+    return sum(r["amount"] for r in rows)
+
+
+def store_nft_transfer(db, address, chain, item, side):
+    """Egy NFT-átutalást ment (ERC-1155 csoportosnál token ID-nként egy sort)."""
+    frm = (item.get("from") or "").lower()
+    to = (item.get("to") or "").lower()
+    contract = ((item.get("rawContract") or {}).get("address") or "").lower()
+    if frm == to or not contract:
+        return 0
+    if item.get("erc1155Metadata"):
+        parts = [(m.get("tokenId"), hex_int(m.get("value"))) for m in item["erc1155Metadata"]]
+    else:
+        parts = [(item.get("erc721TokenId") or item.get("tokenId"), 1)]
+    direction = "in" if side == "to" else "out"
+    key = item.get("uniqueId") or "%s:%s" % (item.get("hash"), contract)
+    added = 0
+    for raw_id, amount in parts:
+        token_id = hex_int(raw_id)
+        if token_id is None or not amount:
+            continue
+        added += db.execute(
+            "INSERT OR IGNORE INTO nft_transfers (address, chain, tx_hash, log_key, block_number, "
+            " block_time, contract, token_id, symbol, direction, amount, counterparty) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (address, chain, item.get("hash"), key, hex_int(item.get("blockNum")) or 0,
+             (item.get("metadata") or {}).get("blockTimestamp"), contract, str(token_id),
+             item.get("asset"), direction, amount, frm if direction == "in" else to),
+        ).rowcount
+    return added
+
+
+def sync_nft_transfers(api, db, address, chain):
+    """Az NFT-mozgások az utoljára látott blokktól (először a 0.-tól). Új sorok száma vagy None."""
+    row = db.execute("SELECT last_block FROM nft_history WHERE address=? AND chain=?",
+                     (address, chain)).fetchone()
+    last = row[0] if row else None
+    start = 0 if last is None else last + 1
+
+    def remember(ok, note, block):
+        db.execute("INSERT OR REPLACE INTO nft_history VALUES (?,?,?,?,?)",
+                   (address, chain, block, ok, note))
+        db.commit()
+
+    added = 0
+    try:
+        head = hex_int(api.rpc(chain, "eth_blockNumber", []))
+        if head is not None and start <= head:
+            for side in ("to", "from"):
+                page = None
+                while True:
+                    params = {
+                        "fromBlock": hex(start), "toBlock": hex(head), side + "Address": address,
+                        "category": ["erc721", "erc1155"], "withMetadata": True,
+                        "excludeZeroValue": False,      # az NFT-nek nincs "értéke"
+                        "maxCount": "0x3e8", "order": "asc",
+                    }
+                    if page:
+                        params["pageKey"] = page
+                    result = api.rpc(chain, "alchemy_getAssetTransfers", [params],
+                                     kind="transfers") or {}
+                    for item in result.get("transfers") or []:
+                        added += store_nft_transfer(db, address, chain, item, side)
+                    db.commit()
+                    page = result.get("pageKey")
+                    if not page:
+                        break
+            last = head
+    except ApiError as error:
+        if error.fatal:
+            raise
+        remember(0, api.safe(error), last)
+        return None
+    remember(1, None, last)
+    fill_block_times(api, db, address, chain, "nft_transfers")
+    return added
+
+
+def classify_nfts(db, address, chain, other_wallets):
+    """Hogyan érkezett, illetve hova került. Az azonos tranzakcióban mozgó pénz dönt."""
+    rows = db.execute(
+        "SELECT rowid, tx_hash, direction, counterparty FROM nft_transfers "
+        "WHERE address=? AND chain=?", (address, chain)).fetchall()
+    sent_in_tx = {tx for _, tx, direction, _ in rows if direction == "out"}
+    trades = {}
+    for rowid, tx_hash, direction, counterparty in rows:
+        if tx_hash not in trades:
+            trades[tx_hash] = tx_trade(db, address, chain, tx_hash)
+        came, went, _ = trades[tx_hash]
+        if counterparty in other_wallets:
+            acq = "internal"
+        elif direction == "in":
+            acq = "bought" if went else "swap" if tx_hash in sent_in_tx else "free"
+        else:
+            acq = "sold" if came else "sent"
+        db.execute("UPDATE nft_transfers SET acq=? WHERE rowid=?", (acq, rowid))
+    db.commit()
+
+
+def price_nfts(api, db, chains, wrapped):
+    """A vételek és eladások pénzoldala: mennyiség és aznapi dollárérték.
+
+    Ha egy tranzakcióban több NFT mozgott, az összeg darabszám szerint oszlik el.
+    """
+    book = PriceBook(api, db, chains, wrapped)
+    rows = db.execute(
+        "SELECT rowid, address, chain, tx_hash, direction, amount, substr(block_time, 1, 10) "
+        "FROM nft_transfers WHERE acq IN ('bought', 'sold') AND usd IS NULL").fetchall()
+    units = {(a, c, t, d): n for a, c, t, d, n in db.execute(
+        "SELECT address, chain, tx_hash, direction, SUM(amount) FROM nft_transfers "
+        "GROUP BY address, chain, tx_hash, direction")}
+    work, needs = [], {}
+    for rowid, address, chain, tx_hash, direction, amount, day in rows:
+        if chain not in book.symbols:
+            continue
+        came, went, symbols = tx_trade(db, address, chain, tx_hash)
+        side = went if direction == "in" else came
+        share = amount / units[(address, chain, tx_hash, direction)]
+        work.append((rowid, chain, day, side, symbols, share))
+        for token in side:
+            if day and (symbols.get(token) or "").upper() not in STABLES:
+                needs.setdefault((chain, token), set()).add(day)
+    for (chain, token), days in sorted(needs.items()):
+        book.ensure(chain, token, days)
+
+    recent = add_days(utc_now().strftime("%Y-%m-%d"), -2)
+    for rowid, chain, day, side, symbols, share in work:
+        parts, total = [], 0.0
+        for token, amount in side.items():
+            symbol = symbols.get(token) or (book.symbols[chain] if token == "native" else short(token))
+            parts.append("%s %s" % (fmt_qty(amount * share), symbol))
+            price = book.get(chain, token, day) if day else None
+            if price is None and symbol.upper() in STABLES:
+                price = 1.0
+            if price is None and day and day >= recent:
+                now = db.execute("SELECT usd_price FROM balances WHERE chain=? AND token_address=? "
+                                 "AND usd_price IS NOT NULL LIMIT 1", (chain, token)).fetchone()
+                price = now[0] if now else None
+            total = None if price is None or total is None else total + amount * share * price
+        db.execute("UPDATE nft_transfers SET money=?, usd=? WHERE rowid=?",
+                   (" + ".join(parts), total, rowid))
+    db.commit()
+
+
+def nft_origin(moves, held):
+    """A meglévő darabok eredete FIFO elven: a megmaradtak a legutóbbi érkezések.
+
+    moves: a token bejövő mozgásai, a legújabb elöl: (idő, acq, darab, pénz, usd).
+    """
+    left, used = held, []
+    for time_, acq, amount, money, usd in moves:
+        if left <= 0:
+            break
+        take = min(left, amount)
+        left -= take
+        used.append((time_, acq, take / amount, money, usd))
+    if not used:
+        return {"time": None, "acq": None, "money": None, "usd": None}
+    kinds = {u[1] for u in used}
+    paid = [u for u in used if u[1] == "bought"]
+    usd = None
+    if left <= 0 and paid and all(u[4] is not None for u in paid):
+        usd = sum(u[4] * u[2] for u in paid)
+    return {"time": used[0][0], "acq": kinds.pop() if len(kinds) == 1 else "mixed",
+            "money": "; ".join(u[3] for u in paid if u[3]) or None, "usd": usd}
+
+
+def nft_gone(db, address):
+    """Az eladott vagy elküldött NFT-k, a legújabb elöl."""
+    names = {(c, t): n for c, t, n in db.execute(
+        "SELECT chain, contract, collection FROM nft_items WHERE address=?", (address,))}
+    return [{"chain": chain, "contract": contract, "token_id": token_id, "time": time_,
+             "collection": names.get((chain, contract)) or symbol or short(contract),
+             "amount": amount, "acq": acq, "money": money, "usd": usd}
+            for chain, contract, token_id, symbol, time_, amount, acq, money, usd in db.execute(
+                "SELECT chain, contract, token_id, symbol, block_time, amount, acq, money, usd "
+                "FROM nft_transfers WHERE address=? AND direction='out' "
+                "ORDER BY block_time DESC", (address,))]
+
+
+class OpenSea:
+    """Az OpenSea API v2 csak olvasásra. A kulcs fejlécben megy, az URL-ben nincs benne."""
+
+    def __init__(self, api_key, pause=0.3):
+        self.api_key = api_key
+        self.pause = pause
+
+    # A próbák ezt a metódust cserélik le, hogy ne kelljen hálózat.
+    def _http(self, url):
+        request = urllib.request.Request(url, headers={
+            "Accept": "application/json", "User-Agent": "tarcafigyelo/" + VERSION,
+            "x-api-key": self.api_key})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status, json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            return error.code, None
+        except (urllib.error.URLError, ValueError, OSError):
+            return 599, None
+
+    def get(self, path):
+        """A válasz (dict), vagy None, ha nem sikerült. Rossz kulcsnál ApiError."""
+        status, data = 599, None
+        for attempt in range(4):
+            status, data = self._http(OPENSEA_URL + path)
+            if status != 429 and status < 500:
+                break
+            time.sleep(2.0 * (2 ** attempt) if self.pause else 0)
+        if status in (401, 403):
+            raise ApiError(status, "OpenSea")
+        if self.pause:
+            time.sleep(self.pause)
+        return data if status == 200 and isinstance(data, dict) else None
+
+
+def coin_usd(api, db, chain, symbol, cache):
+    """Egy fizetőeszköz mostani dollárára a jele alapján, vagy None."""
+    symbol = (symbol or "").upper()
+    if symbol in STABLES:
+        return 1.0
+    if symbol in WRAPPED:
+        symbol = symbol[1:]
+    if symbol not in cache:
+        cache[symbol] = None
+        try:
+            data = api.price_by_symbol(symbol)
+            cache[symbol] = usd_from_prices(((data or {}).get("data") or [{}])[0].get("prices"))
+        except ApiError as error:
+            if error.fatal:
+                raise
+    return cache[symbol]
+
+
+def market_targets(db, wallets):
+    """A nem gyanús kollekciók (lánc, szerződés), amelyekre árat érdemes kérni."""
+    return sorted({(e["chain"], e["contract"])
+                   for _label, address in wallets
+                   for e in nft_collections(db, address) if not e["spam"]})
+
+
+def sync_nft_market(api, opensea, db, wallets):
+    """Floor ár és legjobb ajánlat kollekciónként. Visszaad: (sikeres, sikertelen).
+
+    Ami most nem kérhető le, annak a korábbi adata megmarad (a dátuma mutatja, mikori).
+    """
+    targets = market_targets(db, wallets)
+    if not targets:
+        return 0, 0
+    data = opensea.get("/chains")
+    if data is None:
+        return 0, len(targets)
+    known = {c.get("chain") for c in data.get("chains") or []}
+    prices, done, failed = {}, 0, 0
+    for chain, contract in targets:
+        name = next((n for n in OPENSEA_CHAINS.get(chain, ()) if n in known), None)
+        if not name:
+            failed += 1
+            continue
+        row = db.execute(
+            "SELECT slug, floor, floor_symbol, floor_usd, offer, offer_symbol, offer_usd, "
+            "fee_pct, checked_at FROM nft_market WHERE chain=? AND contract=?",
+            (chain, contract)).fetchone()
+        slug, floor, fsym, fusd, offer, osym, ousd, fee, checked = row or (None,) * 9
+        if not slug:
+            slug = (opensea.get("/chain/%s/contract/%s" % (name, contract)) or {}).get("collection")
+        if not slug:
+            failed += 1
+            continue
+        path = urllib.parse.quote(slug, safe="")
+        got = False
+
+        stats = opensea.get("/collections/%s/stats" % path)
+        total = (stats or {}).get("total")
+        if total and total.get("floor_price") is not None:
+            got = True
+            floor, fsym = num(total["floor_price"]), total.get("floor_price_symbol") or None
+            price = coin_usd(api, db, chain, fsym, prices) if floor else None
+            fusd = 0.0 if floor == 0 else None if price is None else floor * price
+
+        answer = opensea.get("/collections/%s/offer_aggregates?limit=1&sort_direction=desc" % path)
+        if answer is not None and answer.get("offer_aggregates") is not None:
+            got = True
+            offers = answer["offer_aggregates"]
+            best = (offers[0].get("offer_price") or {}) if offers else {}
+            offer, osym = (num(best.get("token_unit")), best.get("symbol")) if offers else (0.0, None)
+            ousd = num(best.get("usd_price")) if offers else 0.0
+            if ousd is None and offer is not None:
+                price = coin_usd(api, db, chain, osym, prices)
+                ousd = None if price is None else offer * price
+
+        if fee is None:
+            info = opensea.get("/collections/%s" % path)
+            if info and info.get("fees") is not None:
+                fee = sum(num(f.get("fee")) or 0 for f in info["fees"] if f.get("required"))
+
+        done, failed = (done + 1, failed) if got else (done, failed + 1)
+        if got:
+            checked = iso(utc_now())
+        db.execute("INSERT OR REPLACE INTO nft_market VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (chain, contract, slug, floor, fsym, fusd, offer, osym, ousd, fee, checked))
+        db.commit()
+    return done, failed
+
+
+def nft_values(entry, market, swap_fee):
+    """A kollekció mostani értéke a darabszámra. swap_fee: egy csere díja a láncon (USD)."""
+    floor, fsym, fusd, offer, osym, ousd, fee, checked = market or (None,) * 8
+    count = entry["count"]
+    entry.update(
+        floor=floor, floor_symbol=fsym, offer=offer, offer_symbol=osym,
+        floor_usd=None if fusd is None else fusd * count,
+        offer_usd=None if ousd is None else ousd * count,
+        fee_pct=fee, checked_at=checked, net_usd=None, not_worth=False)
+    if offer and ousd is not None and swap_fee is not None:
+        sales = len(entry["items"]) or count     # tételenként egy tranzakció
+        gas = swap_fee * NFT_SELL_GAS / SWAP_GAS * sales
+        net = ousd * count * (1 - (fee or 0) / 100) - gas
+        entry["net_usd"] = max(net, 0.0)
+        entry["not_worth"] = net <= 0
+
+
+def nft_collections(db, address):
+    """Egy cím NFT-i kollekciónként, a kézi scam-jelöléssel együtt.
+
+    Ahol az NFT-lista nem kérhető le, ott az egyenlegekből ismert kollekció és darabszám marad.
+    """
+    flags = {(c, t): spam for c, t, spam in db.execute(
+        "SELECT chain, token_address, spam FROM token_flags WHERE address=?", (address,))}
+    moves = {}
+    for chain, contract, token_id, *move in db.execute(
+            "SELECT chain, contract, token_id, block_time, acq, amount, money, usd "
+            "FROM nft_transfers WHERE address=? AND direction='in' "
+            "ORDER BY block_number DESC, rowid DESC", (address,)):
+        moves.setdefault((chain, contract, token_id), []).append(move)
+    found = {}
+    for chain, contract, token_id, standard, amount, collection, name, spam in db.execute(
+            "SELECT chain, contract, token_id, standard, amount, collection, name, spam "
+            "FROM nft_items WHERE address=?", (address,)):
+        entry = found.setdefault((chain, contract), {
+            "chain": chain, "contract": contract, "collection": collection,
+            "count": 0, "spam": bool(spam), "items": []})
+        entry["count"] += amount
+        entry["items"].append(dict(
+            nft_origin(moves.get((chain, contract, token_id), []), amount),
+            token_id=token_id, name=name, standard=standard, amount=amount))
+
+    listed = {chain for chain, _ in found}
+    listed.update(row[0] for row in db.execute(
+        "SELECT chain FROM nft_sync WHERE address=? AND ok=1", (address,)))
+    for chain, contract, symbol, name, amount in db.execute(
+            "SELECT chain, token_address, symbol, name, amount FROM balances "
+            "WHERE address=? AND source='nft'", (address,)):
+        if chain not in listed:
+            found[(chain, contract)] = {
+                "chain": chain, "contract": contract,
+                "collection": symbol or name or short(contract),
+                "count": int(round(amount)), "spam": False, "items": []}
+
+    market = {(c, t): row for c, t, *row in db.execute(
+        "SELECT chain, contract, floor, floor_symbol, floor_usd, offer, offer_symbol, offer_usd, "
+        "fee_pct, checked_at FROM nft_market")}
+    swap_fees = dict(db.execute("SELECT chain, fee_usd FROM chain_info").fetchall())
+    for key, entry in found.items():
+        flag = flags.get(key)
+        entry["spam_manual"] = flag is not None
+        if flag is not None:
+            entry["spam"] = bool(flag)          # a kézi jelölés az erősebb
+        entry["items"].sort(key=lambda i: (len(i["token_id"]), i["token_id"]))
+        paid = [i for i in entry["items"] if i["acq"] in ("bought", "mixed")]
+        known = [i["usd"] for i in paid if i["usd"] is not None]
+        entry["paid_usd"] = sum(known) if known else None
+        entry["paid_partial"] = len(known) < len(paid)
+        entry["last_time"] = max((i["time"] for i in entry["items"] if i["time"]), default=None)
+        nft_values(entry, market.get(key), swap_fees.get(key[0]))
+    return sorted(found.values(), key=lambda e: (e["chain"], e["collection"].lower()))
+
+
+# --------------------------------------------------------------------------
 # Mozgások
 # --------------------------------------------------------------------------
 
@@ -795,11 +1298,11 @@ def classify(db, address, chain, other_wallets):
     db.commit()
 
 
-def fill_block_times(api, db, address, chain):
+def fill_block_times(api, db, address, chain, table="transfers"):
     """Ahol a mozgáshoz nem jött időpont, ott a blokk időbélyegét kérdezzük le."""
     blocks = [row[0] for row in db.execute(
-        "SELECT DISTINCT block_number FROM transfers WHERE address=? AND chain=? "
-        "AND (block_time IS NULL OR block_time = '') AND block_number > 0 LIMIT 200",
+        "SELECT DISTINCT block_number FROM %s WHERE address=? AND chain=? "
+        "AND (block_time IS NULL OR block_time = '') AND block_number > 0 LIMIT 200" % table,
         (address, chain))]
     for block in blocks:
         try:
@@ -813,11 +1316,15 @@ def fill_block_times(api, db, address, chain):
             continue
         text = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%S.000Z")
-        db.execute(
-            "UPDATE transfers SET block_time=?, price_status = CASE "
-            "  WHEN direction='in' AND price_status='none' THEN 'pending' ELSE price_status END "
-            "WHERE address=? AND chain=? AND block_number=?",
-            (text, address, chain, block))
+        if table == "transfers":
+            db.execute(
+                "UPDATE transfers SET block_time=?, price_status = CASE "
+                "  WHEN direction='in' AND price_status='none' THEN 'pending' ELSE price_status END "
+                "WHERE address=? AND chain=? AND block_number=?",
+                (text, address, chain, block))
+        else:
+            db.execute("UPDATE %s SET block_time=? WHERE address=? AND chain=? AND block_number=?"
+                       % table, (text, address, chain, block))
     db.commit()
 
 
@@ -1252,7 +1759,7 @@ def run_probe(api, config, args):
     return 0
 
 
-def run_sync(api, db, config, args):
+def run_sync(api, db, config, args, opensea=None):
     wallets = config["wallets"]
     chains = select_chains(config, args)
     names = {slug: name for slug, name, _ in chains}
@@ -1298,6 +1805,39 @@ def run_sync(api, db, config, args):
             for note in notes[:8]:
                 print("  megjegyzés: %s" % note)
             sync_fees(api, db, chains, config)
+
+        print("NFT-k…")
+        for label, address in wallets:
+            held, failed = [], []
+            for slug, name, _symbol in chains:
+                count = sync_nfts(api, db, address, slug)
+                if count is None:
+                    failed.append(name)
+                elif count:
+                    held.append("%s: %d" % (name, count))
+            print("  %-14s %s" % (label[:14], ", ".join(held) or "nincs NFT"))
+            if failed:
+                print("  %-14s nem kérhető le: %s" % (label[:14], ", ".join(failed)))
+        if not args.only_balances:
+            print("NFT-előzmények…")
+            for _label, address in wallets:
+                for slug, _name, _symbol in chains:
+                    if sync_nft_transfers(api, db, address, slug) is not None:
+                        classify_nfts(db, address, slug, all_addresses - {address})
+            price_nfts(api, db, chains, config["wrapped"])
+        if opensea is None:
+            print("NFT-árak: nincs OPENSEA_API_KEY a .env fájlban, ez a rész kimarad.")
+        else:
+            print("NFT-árak (OpenSea)…")
+            try:
+                done, failed = sync_nft_market(api, opensea, db, wallets)
+                print("  %d kollekció frissült%s"
+                      % (done, ", %d-hez nincs adat" % failed if failed else ""))
+            except ApiError as error:
+                if error.fatal and error.body != "OpenSea":
+                    raise
+                print("  Az OpenSea nem fogadta el a kulcsot (%s). Ellenőrizd a .env fájlt."
+                      % error.status)
     except BudgetExceeded:
         print("\nA beállított havi keret (%d CU) elfogyott. Emeld meg a config.ini-ben, "
               "vagy futtasd újra a következő hónapban." % config["monthly_cu"])
@@ -1439,7 +1979,7 @@ def print_report(db, config):
         return
     for address, label in wallets:
         tokens = evaluate(db, address)
-        nfts = [t for t in tokens if t["nft"]]
+        nfts = [c for c in nft_collections(db, address) if not c["spam"]]
         spam = [t for t in tokens if t["spam"] and not t["nft"]]
         rest = [t for t in tokens if not t["spam"] and not t["nft"]]
         crumbs = [t for t in rest if t["leftover"] and (t["value"] or 0) < 0.01]
@@ -1490,7 +2030,7 @@ def print_report(db, config):
                 "%s (%s)" % (t["symbol"], chain_name(t)) for t in crumbs)))
         if nfts:
             print("  NFT-kollekciók (%d): %s" % (len(nfts), ", ".join(
-                "%s ×%d" % (t["symbol"], round(t["amount"])) for t in nfts)))
+                "%s ×%d" % (c["collection"], c["count"]) for c in nfts)))
         if spam:
             print("  Scam-gyanús (%d):" % len(spam))
             for t in spam[:25]:
@@ -1518,6 +2058,13 @@ def get_api_key():
         return None
     # Ha valaki a teljes endpoint URL-t másolta be, abból is csak a kulcs kell.
     return api_key.strip().rstrip("/").split("/")[-1] or None
+
+
+def get_opensea_client():
+    """OpenSea kliens a környezetből vagy a .env fájlból vett kulccsal; ha nincs, None."""
+    env = load_env(os.path.join(HERE, ".env"))
+    key = (os.environ.get("OPENSEA_API_KEY") or env.get("OPENSEA_API_KEY") or "").strip()
+    return OpenSea(key) if key else None
 
 
 def open_db(path):
@@ -1584,7 +2131,7 @@ def main(argv=None):
         db.execute("UPDATE transfers SET price_status='pending' "
                    "WHERE direction='in' AND price_status='none'")
         db.commit()
-    code = run_sync(api, db, config, args)
+    code = run_sync(api, db, config, args, get_opensea_client())
     print_report(db, config)
     return code
 

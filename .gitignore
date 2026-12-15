@@ -6,3 +6,4 @@ tarca.sqlite3
 tarca.sqlite3-wal
 tarca.sqlite3-shm
 __pycache__/
+nft_probe.txt
