@@ -464,6 +464,99 @@ class FakeOpenSea(fetch.OpenSea):
         return 200, {"fees": [{"fee": 1.0, "required": True}, {"fee": 5.0, "required": False}]}
 
 
+class NftScamTests(Base):
+    APES = "0x" + "ab" * 20
+    AIR = "0x" + "cd" * 20
+
+    def rules(self, **kw):
+        args = dict(names=["Apes"], alchemy=False, acqs=["free"], mass=False, nameless=False,
+                    market=None)
+        args.update(kw)
+        return fetch.nft_spam_reasons(**args)
+
+    def test_rules(self):
+        # amiért fizettem, vagy a saját címről jött, az soha nem scam
+        self.assertEqual(self.rules(alchemy=True, acqs=["bought"]), [])
+        self.assertEqual(self.rules(alchemy=True, acqs=["internal"]), [])
+        self.assertEqual(self.rules(alchemy=True, acqs=["mixed"]), [])
+        self.assertEqual(self.rules(names=["visit x.com"], acqs=["bought"]), [])
+        # az Alchemy és a link a névben az OpenSea nélkül is számít
+        self.assertEqual(self.rules(alchemy=True), ["az Alchemy scamnek jelöli"])
+        self.assertEqual(self.rules(names=["Claim at airdrop.xyz"]), ["link a névben"])
+        # ár nélküli szabályok csak akkor, ha az OpenSea-t már megkérdeztük
+        self.assertEqual(self.rules(names=["Reward voucher"]), [])
+        self.assertEqual(self.rules(names=["Reward voucher"], market=(False, True)),
+                         ["csalogató név, nincs ára"])
+        self.assertEqual(self.rules(names=["Reward voucher"], market=(True, True)), [])
+        # egy ismert, értéktelen, kéretlenül kapott darab még nem scam
+        self.assertEqual(self.rules(market=(False, True)), [])
+        self.assertIn("az OpenSea nem ismeri", self.rules(market=(False, False))[0])
+        self.assertIn("tömeges", self.rules(market=(False, True), mass=True)[0])
+        self.assertIn("névtelen", self.rules(market=(False, True), nameless=True)[0])
+        # van értéke: nem gyanús
+        self.assertEqual(self.rules(market=(True, False), mass=True), [])
+        # csere vagy ismeretlen eredet: nem kéretlen
+        self.assertEqual(self.rules(acqs=["swap"], market=(False, False)), [])
+        self.assertEqual(self.rules(acqs=[None], market=(False, False)), [])
+
+    def sync(self, contract, collection, moves, opensea, held=((1, 1),), spam=False):
+        api = FakeAlchemy(self.db)
+        api.nft_moves = {E: moves}
+        api.nft_pages = {E: [{"ownedNfts": [
+            nft(contract, str(i), collection, balance=str(n), spam=spam) for i, n in held]}]}
+        run_quiet(fetch.run_sync, api, self.db, make_config(), make_args(), opensea)
+
+    def entry(self, contract):
+        return next(e for e in fetch.nft_collections(self.db, A) if e["contract"] == contract)
+
+    def test_unknown_contract_after_free_airdrop_is_flagged_and_not_queried_again(self):
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, self.AIR, 1)]
+        opensea = FakeOpenSea({})
+        self.sync(self.AIR, "Free Gift", moves, opensea)
+        e = self.entry(self.AIR)
+        self.assertTrue(e["spam"])
+        self.assertIn("az OpenSea nem ismeri", e["spam_reason"])
+        # a gyanús kollekcióra nem kérünk újra árat
+        again = FakeOpenSea({})
+        self.sync(self.AIR, "Free Gift", moves, again)
+        self.assertEqual(again.calls, [])
+
+    def test_known_but_worthless_free_nft_stays_visible(self):
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, self.APES, 1)]
+        self.sync(self.APES, "Apes", moves, FakeOpenSea({"apes": (0, [])}))
+        e = self.entry(self.APES)
+        self.assertEqual((e["spam"], e["spam_reason"]), (False, ""))
+
+    def test_mass_drop_of_unknown_contract(self):
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, self.AIR, i) for i in (1, 2, 3)]
+        self.sync(self.AIR, "Dropper", moves, FakeOpenSea({}), held=((1, 1), (2, 1), (3, 1)))
+        reason = self.entry(self.AIR)["spam_reason"]
+        self.assertIn("tömeges küldés", reason)
+        self.assertIn("nem ismeri", reason)
+
+    def test_alchemy_flag_does_not_hide_what_i_paid_for(self):
+        # 0xt2: ebben a tranzakcióban pénz ment ki (lásd TRANSFERS)
+        moves = [move(200, "2024-02-01", "0xt2", ROUTER, A, self.APES, 1)]
+        self.sync(self.APES, "Apes", moves, None, spam=True)
+        self.assertFalse(self.entry(self.APES)["spam"])
+
+    def test_alchemy_flag_manual_price_and_manual_scam(self):
+        # ingyenesként érkezett, az Alchemy szerint scam
+        moves = [move(400, "2024-04-01", "0xn1", STRANGER, A, self.AIR, 1)]
+        self.sync(self.AIR, "Spammy", moves, None, spam=True)
+        self.assertTrue(self.entry(self.AIR)["spam"])
+        # kézzel „fizettem érte"-re állítva már nem gyanús
+        item = self.entry(self.AIR)["items"][0]
+        self.assertIsNotNone(item["transfer_id"])
+        self.db.execute("INSERT INTO nft_flags VALUES (?, NULL)", (item["transfer_id"],))
+        self.assertFalse(self.entry(self.AIR)["spam"])
+        # a kézi scam-jelölés mindennél erősebb
+        self.db.execute("INSERT INTO token_flags (address, chain, token_address, spam) "
+                        "VALUES (?,?,?,1)", (A, E, self.AIR))
+        e = self.entry(self.AIR)
+        self.assertEqual((e["spam"], e["spam_reason"]), (True, "kézzel megjelölve"))
+
+
 class NftMarketTests(Base):
     APES = "0x" + "ab" * 20
 

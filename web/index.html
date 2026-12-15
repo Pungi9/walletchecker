@@ -567,7 +567,7 @@ function nftRow(n) {
     </div>`).join('');
   const detail = open ? `
     <div class="detail">${items || '<div class="s">Ezen a láncon csak a darabszám ismert.</div>'}
-      <div class="foot"><div class="meta"><span>Szerződés: <span class="mono">${esc(n.contract)}</span></span></div>
+      <div class="foot"><div class="meta"><span>Szerződés: <span class="mono">${esc(n.contract)}</span></span>${n.spam && n.spam_reason ? `<span>Gyanú oka: ${esc(n.spam_reason)}</span>` : ''}</div>
         <div class="actions">
           ${n.spam_manual ? `<button class="btn small" data-act="nftspam" data-id="${esc(n.id)}" data-v="">Kézi jelölés törlése</button>` : ''}
           <button class="btn small ${n.spam ? '' : 'danger'}" data-act="nftspam" data-id="${esc(n.id)}" data-v="${n.spam ? '0' : '1'}">${n.spam ? 'Nem scam' : 'Scam-nek jelölöm'}</button>
@@ -579,6 +579,7 @@ function nftRow(n) {
       <button class="tok" data-act="toggle" data-id="${esc(n.id)}" aria-expanded="${open}">
         ${ICON.chev()}<span class="ico ${n.spam ? 'ghost' : ''}">${esc(n.collection.slice(0, 2).toUpperCase())}</span>
         <span class="names"><span class="sym">${esc(n.collection)}</span>
+        ${n.spam && n.spam_reason ? `<span class="s">${esc(n.spam_reason)}</span>` : ''}
         ${S.data.wallets.length > 1 ? `<span class="tags"><span class="tag plain">${esc(n.wallet_label)}</span></span>` : ''}</span>
       </button>
       <div><span class="net">${esc(n.chain_name)}</span></div>

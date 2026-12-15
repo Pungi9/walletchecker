@@ -44,6 +44,7 @@ PORTFOLIO_NETWORKS = 5      # az Alchemy ennyi hálózatot enged címenként egy
 PRICE_WINDOW_DAYS = 300     # napi felbontású ártörténetet legfeljebb ekkora ablakban kérünk
 DEX_BATCH = 30              # a DexScreener ennyi címet enged egy kérésben
 SWAP_GAS = 180000           # egy átlagos DEX-csere gázigénye a díjbecsléshez
+NFT_MASS_DROP = 3           # ennyi ingyenes darab egy tranzakcióban már tömeges küldés
 NFT_SELL_GAS = 250000       # egy NFT-ajánlat elfogadásának gázigénye (becslés)
 OPENSEA_URL = "https://api.opensea.io/api/v2"
 # Alchemy hálózatnév → az OpenSea lehetséges láncnevei; a /chains válasza dönti el, melyik él.
@@ -1020,6 +1021,7 @@ class OpenSea:
     def __init__(self, api_key, pause=0.3):
         self.api_key = api_key
         self.pause = pause
+        self.last_status = None      # az utolsó get() HTTP-állapota (a 404 válasz, nem hiba)
 
     # A próbák ezt a metódust cserélik le, hogy ne kelljen hálózat.
     def _http(self, url):
@@ -1042,6 +1044,7 @@ class OpenSea:
             if status != 429 and status < 500:
                 break
             time.sleep(2.0 * (2 ** attempt) if self.pause else 0)
+        self.last_status = status
         if status in (401, 403):
             raise ApiError(status, "OpenSea")
         if self.pause:
@@ -1100,7 +1103,14 @@ def sync_nft_market(api, opensea, db, wallets):
         if not slug:
             slug = (opensea.get("/chain/%s/contract/%s" % (name, contract)) or {}).get("collection")
         if not slug:
-            failed += 1
+            if opensea.last_status in (200, 404):
+                # az OpenSea nem ismeri a szerződést: ez adat (scam-jelzés), nem hiba
+                db.execute("INSERT OR REPLACE INTO nft_market (chain, contract, checked_at) "
+                           "VALUES (?,?,?)", (chain, contract, iso(utc_now())))
+                db.commit()
+                done += 1
+            else:
+                failed += 1
             continue
         path = urllib.parse.quote(slug, safe="")
         got = False
@@ -1155,6 +1165,34 @@ def nft_values(entry, market, swap_fee):
         entry["not_worth"] = net <= 0
 
 
+def nft_spam_reasons(names, alchemy, acqs, mass, nameless, market):
+    """Egy NFT-kollekció scam-gyanújának okai (üres lista: nem gyanús).
+
+    names: a kollekció és a tételek nevei; alchemy: az Alchemy jelzése; acqs: a megmaradt
+    darabok eredete; mass: egy tranzakcióban tömegesen érkezett-e; nameless: nincs neve;
+    market: None, ha még nem kérdeztük meg az OpenSea-t, különben (van-e értéke, ismeri-e).
+    """
+    if any(acq in ("bought", "internal", "mixed") for acq in acqs):
+        return []       # amiért fizettem, vagy a saját címemről jött, azt nem tekintjük scamnek
+    reasons = []
+    if alchemy:
+        reasons.append("az Alchemy scamnek jelöli")
+    text = " ".join(n for n in names if n)
+    if LINK.search(text):
+        reasons.append("link a névben")
+    if market is not None and not market[0]:         # megnéztük, és nincs ára
+        if LURE.search(text):
+            reasons.append("csalogató név, nincs ára")
+        if acqs and all(acq == "free" for acq in acqs):
+            soft = [label for label, hit in (
+                ("az OpenSea nem ismeri a szerződést", not market[1]),
+                ("tömeges küldés egy tranzakcióban", mass),
+                ("névtelen kollekció", nameless)) if hit]
+            if soft:
+                reasons.append("nincs ára, kéretlenül érkezett (%s)" % ", ".join(soft))
+    return reasons
+
+
 def nft_collections(db, address):
     """Egy cím NFT-i kollekciónként, a kézi scam-jelöléssel együtt.
 
@@ -1181,7 +1219,7 @@ def nft_collections(db, address):
             "FROM nft_items WHERE address=?", (address,)):
         entry = found.setdefault((chain, contract), {
             "chain": chain, "contract": contract, "collection": collection,
-            "count": 0, "spam": bool(spam), "items": []})
+            "count": 0, "spam": False, "alchemy_spam": bool(spam), "items": []})
         entry["count"] += amount
         entry["items"].append(dict(
             nft_origin(moves.get((chain, contract, token_id), []), amount),
@@ -1197,17 +1235,33 @@ def nft_collections(db, address):
             found[(chain, contract)] = {
                 "chain": chain, "contract": contract,
                 "collection": symbol or name or short(contract),
-                "count": int(round(amount)), "spam": False, "items": []}
+                "count": int(round(amount)), "spam": False, "spam_reason": "", "items": []}
 
     market = {(c, t): row for c, t, *row in db.execute(
         "SELECT chain, contract, floor, floor_symbol, floor_usd, offer, offer_symbol, offer_usd, "
         "fee_pct, checked_at FROM nft_market")}
+    known = {(c, t) for c, t, slug in db.execute("SELECT chain, contract, slug FROM nft_market")
+             if slug}
+    mass = {(c, t) for c, t in db.execute(
+        "SELECT chain, contract FROM nft_transfers WHERE address=? AND direction='in' "
+        "AND acq='free' GROUP BY chain, contract, tx_hash HAVING SUM(amount) >= ?",
+        (address, NFT_MASS_DROP))}
     swap_fees = dict(db.execute("SELECT chain, fee_usd FROM chain_info").fetchall())
     for key, entry in found.items():
         flag = flags.get(key)
         entry["spam_manual"] = flag is not None
+        row = market.get(key)
+        checked = row is not None and row[-1] is not None      # az OpenSea már válaszolt
+        names = [entry["collection"]] + [i["name"] for i in entry["items"]]
+        reasons = nft_spam_reasons(
+            names, entry.pop("alchemy_spam", False), [i["acq"] for i in entry["items"]],
+            key in mass, not any(i["name"] for i in entry["items"]) and
+            entry["collection"] == short(key[1]),
+            (bool(row[0]) or bool(row[3]), key in known) if checked else None
+        ) if entry["items"] else []
         if flag is not None:
-            entry["spam"] = bool(flag)          # a kézi jelölés az erősebb
+            reasons = ["kézzel megjelölve"] if flag else []     # a kézi jelölés az erősebb
+        entry["spam"], entry["spam_reason"] = bool(reasons), "; ".join(reasons)
         entry["items"].sort(key=lambda i: (len(i["token_id"]), i["token_id"]))
         paid = [i for i in entry["items"] if i["acq"] in ("bought", "mixed")]
         known = [i["usd"] for i in paid if i["usd"] is not None]
