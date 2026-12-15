@@ -980,18 +980,18 @@ def nft_origin(moves, held):
     """A meglévő darabok eredete FIFO elven: a megmaradtak a legutóbbi érkezések.
 
     moves: a token bejövő mozgásai, a legújabb elöl:
-    (idő, acq, darab, pénz, usd, mozgás azonosítója, kézi-e).
+    (idő, acq, darab, pénz, usd, mozgás azonosítója, tranzakció, kézi-e).
     """
     left, used = held, []
-    for time_, acq, amount, money, usd, transfer_id, manual in moves:
+    for time_, acq, amount, money, usd, transfer_id, tx_hash, manual in moves:
         if left <= 0:
             break
         take = min(left, amount)
         left -= take
-        used.append((time_, acq, take / amount, money, usd, transfer_id, manual))
+        used.append((time_, acq, take / amount, money, usd, transfer_id, tx_hash, manual))
     if not used:
         return {"time": None, "acq": None, "money": None, "usd": None,
-                "transfer_id": None, "manual": False}
+                "transfer_id": None, "tx_hash": None, "manual": False}
     kinds = {u[1] for u in used}
     paid = [u for u in used if u[1] == "bought"]
     usd = None
@@ -999,7 +999,7 @@ def nft_origin(moves, held):
         usd = sum(u[4] * u[2] for u in paid)
     return {"time": used[0][0], "acq": kinds.pop() if len(kinds) == 1 else "mixed",
             "money": "; ".join(u[3] for u in paid if u[3]) or None, "usd": usd,
-            "transfer_id": used[0][5], "manual": any(u[6] for u in used)}
+            "transfer_id": used[0][5], "tx_hash": used[0][6], "manual": any(u[7] for u in used)}
 
 
 def nft_gone(db, address):
@@ -1221,10 +1221,10 @@ def nft_collections(db, address):
     manual = dict(db.execute("SELECT transfer_id, usd FROM nft_flags").fetchall())
     moves = {}
     for chain, contract, token_id, *move in db.execute(
-            "SELECT chain, contract, token_id, block_time, acq, amount, money, usd, rowid "
+            "SELECT chain, contract, token_id, block_time, acq, amount, money, usd, rowid, tx_hash "
             "FROM nft_transfers WHERE address=? AND direction='in' "
             "ORDER BY block_number DESC, rowid DESC", (address,)):
-        transfer_id = move[-1]
+        transfer_id = move[-2]
         is_manual = transfer_id in manual
         if is_manual:       # a kézi jelölés az erősebb: vásárolt, a megadott áron
             price = manual[transfer_id]

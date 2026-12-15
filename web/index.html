@@ -558,12 +558,32 @@ function nftTotals(list) {
   };
   const partial = list.some((n) => n.floor_usd == null || n.offer_usd == null);
   const checked = list.map((n) => n.checked_at).filter(Boolean).sort()[0];
+  const costs = list.filter((n) => n.paid_usd != null);
+  const incomplete = list.some((n) => n.paid_partial);
+  const cost = costs.length || incomplete
+    ? usd(costs.reduce((a, n) => a + n.paid_usd, 0)) + (incomplete ? ' *' : '') : '–';
   return `<div class="bar ntotals">
+    <span>Bekerülés összesen <b class="mono">${cost}</b></span>
     <span>Floor összesen <b class="mono">${sum('floor_usd')}</b></span>
     <span>Ajánlat összesen <b class="mono">${sum('offer_usd')}</b></span>
     <span>Ajánlat díjak után <b class="mono">${sum('net_usd')}</b></span>${totalChange(list)}
-    <span class="s">${checked ? 'OpenSea, legrégebbi adat: ' + esc(day(checked)) : ''}${partial ? ' · * nem minden kollekcióhoz van adat' : ''}</span>
+    <span class="s">${checked ? 'OpenSea, legrégebbi adat: ' + esc(day(checked)) : ''}${partial ? ' · * nem minden kollekcióhoz van adat' : ''}${incomplete ? ' · a bekerülés melletti *: hiányzó vételár van benne' : ''}</span>
   </div>`;
+}
+
+// Hol nézhető meg a vétel tranzakciója (ahol biztosan ismert az explorer).
+const EXPLORER = {
+  'eth-mainnet': 'https://etherscan.io/tx/', 'base-mainnet': 'https://basescan.org/tx/',
+  'arb-mainnet': 'https://arbiscan.io/tx/', 'opt-mainnet': 'https://optimistic.etherscan.io/tx/',
+  'polygon-mainnet': 'https://polygonscan.com/tx/', 'bnb-mainnet': 'https://bscscan.com/tx/',
+  'linea-mainnet': 'https://lineascan.build/tx/', 'gnosis-mainnet': 'https://gnosisscan.io/tx/',
+  'monad-mainnet': 'https://monadscan.com/tx/',
+};
+function txLink(chain, hash) {
+  if (!hash) return '';
+  const label = esc(shortId(hash));
+  return EXPLORER[chain] && /^0x[0-9a-fA-F]{64}$/.test(hash)
+    ? `<a href="${EXPLORER[chain]}${hash}" target="_blank" rel="noopener noreferrer">${label}</a>` : `<span class="mono">${label}</span>`;
 }
 
 // A „nem fizettem érte" jelölés átírása: ha az árat előre, másik címről fizetted ki.
@@ -573,7 +593,8 @@ function nftPriceButtons(i) {
   if (i.manual) {
     return `<div>${set('Ár átírása')} <button class="lbtn" data-act="nftprice" data-lot="${i.transfer_id}" data-v="clear">Kézi jelölés törlése</button></div>`;
   }
-  return i.acq === 'bought' ? '' : `<div>${set('Fizettem érte')}</div>`;
+  if (i.acq === 'bought') return `<div>${set(i.usd == null ? 'Vételár megadása' : 'Ár átírása')}</div>`;
+  return `<div>${set('Fizettem érte')}</div>`;
 }
 
 // Floor a vételárhoz képest, a megvett darabokra; tájékoztató érték, nem eladási ár.
@@ -595,7 +616,9 @@ function nftRow(n) {
       <div>${!n.spam && i.image ? nftImg(i.image, 'class="thumb"', '') : ''}${esc(i.name || n.collection)}<div class="s">#${esc(shortId(i.token_id))} · ${esc(i.standard || '')}${i.amount > 1 ? ' · ' + i.amount + ' db' : ''}</div></div>
       <div class="num">${esc(day(i.time))}</div>
       <div>${i.acq === 'free' ? `<span class="tag free">${ICON.gift()}Ingyenes</span>` : esc(NFT_ACQ[i.acq] || 'Eredet ismeretlen')}${i.manual ? ' <span class="s">(kézi)</span>' : ''}${nftPriceButtons(i)}</div>
-      <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
+      <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div>` : ''}${i.acq === 'bought' && i.usd == null
+        ? '<div><span class="tag dust">vételár hiányzik</span></div>' : i.money ? `<div class="s mono">${usd(i.usd)}</div>` : ''}
+        ${i.tx_hash && i.acq !== 'internal' ? `<div class="s">tx ${txLink(n.chain, i.tx_hash)}</div>` : ''}</div>
     </div>`).join('');
   const detail = open ? `
     <div class="detail">${items || '<div class="s">Ezen a láncon csak a darabszám ismert.</div>'}
@@ -616,7 +639,7 @@ function nftRow(n) {
       </button>
       <div><span class="net">${esc(n.chain_name)}</span></div>
       <div class="r num">${n.count} db</div>
-      <div class="r num npaid"><span class="s">vétel </span>${n.paid_usd == null ? '–' : usd(n.paid_usd) + (n.paid_partial ? ' +' : '')}<div class="s">${n.last_time ? esc(day(n.last_time)) : ''}</div>${nftChange(n)}</div>
+      <div class="r num npaid"><span class="s">bekerülés </span>${n.paid_usd == null ? '–' : usd(n.paid_usd)}${n.paid_partial ? '<div><span class="tag dust">ár hiányzik</span></div>' : ''}<div class="s">${n.last_time ? esc(day(n.last_time)) : ''}</div>${nftChange(n)}</div>
       <div class="r num nfloor"><span class="s">floor </span>${nftPrice(n.floor, n.floor_usd, 'nincs hirdetés')}<div class="s">${n.floor ? esc(qty(n.floor) + ' ' + (n.floor_symbol || '')) : ''}</div></div>
       <div class="r num noffer"><span class="s">ajánlat </span>${nftPrice(n.offer, n.offer_usd, 'nincs')}<div class="s">${n.not_worth ? '<span class="tag spam">nem éri meg eladni</span>' : n.offer ? esc(qty(n.offer) + ' ' + (n.offer_symbol || '')) : ''}</div></div>
     </div>
@@ -643,7 +666,12 @@ function nftTab(g) {
       <div class="r">${i.money ? `<div class="num">${esc(i.money)}</div><div class="s mono">${usd(i.usd)}</div>` : ''}</div>
     </div>`).join('') + '</div>' : ''}` : '';
   const hint = S.data.has_opensea_key ? '' : '<div class="bar">A floor árhoz és az ajánlathoz írj <span class="mono">OPENSEA_API_KEY</span> sort a <span class="mono">.env</span> fájlba, majd indítsd újra a programot.</div>';
-  return `${wallets}${hint}${normal.length ? nftTotals(normal) : ''}${normal.map(nftRow).join('') || '<div class="empty">Nincs NFT.</div>'}${hidden}${left}
+  const missing = normal.filter((n) => n.paid_partial);
+  const onlyMissing = missing.length && S.open['nft-missing'];
+  const missingBar = missing.length ? `
+    <div class="bar"><button class="btn small" data-act="toggle" data-id="nft-missing" aria-expanded="${!!onlyMissing}">${onlyMissing ? 'Mind az NFT mutatása' : 'Csak a hiányos vételárúak mutatása'} (${missing.length})</button></div>` : '';
+  const shown = onlyMissing ? missing : normal;
+  return `${wallets}${hint}${normal.length ? nftTotals(normal) : ''}${missingBar}${shown.map(nftRow).join('') || '<div class="empty">Nincs NFT.</div>'}${hidden}${left}
   <div class="below">A floor a legolcsóbb hirdetés, nem eladási ár. Az „ajánlat díjak után” a legjobb kollekciós ajánlatból a kötelező díjat és a becsült gázt vonja le. A vételárban a tranzakciós díj nincs benne.</div>`;
 }
 

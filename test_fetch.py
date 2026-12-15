@@ -573,6 +573,7 @@ class NftViewTests(Base):
                   FakeOpenSea({"apes": (10, [])}))
         entry = fetch.nft_collections(self.db, A)[0]
         items = {i["token_id"]: i for i in entry["items"]}
+        self.assertEqual(items["1"]["tx_hash"], "0xt2")
         self.assertEqual(items["1"]["image"], "https://cdn.example/1.png")
         self.assertIsNone(items["2"]["image"])                  # csak https-kép kerül ki
         self.assertEqual(entry["image"], "https://cdn.example/1.png")
