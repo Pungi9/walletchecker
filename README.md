@@ -16,7 +16,10 @@ scam-gyanús tokeneket is megmutatja, csak külön listában.
 - **Ingyenes jelölő:** látszik, mit kaptál ingyen (airdrop, claim) és mit vettél.
 - **Díj alatt jelölő:** látszik, ha egy token eladásának díja több, mint amennyit ér.
 - **Scam-gyanús tokenek külön lapon**, az indokkal együtt; kézzel át is jelölhetők.
-- **NFT-kollekciók** és az eladás utáni töredékek külön listában.
+- **NFT-k darabonként:** mikor és mennyiért érkeztek, bélyegkép, a kollekció floor ára és
+  legjobb ajánlata (OpenSea), a bekerülési érték összesen, és hogy a floor a vételárhoz képest
+  mennyit változott.
+- **NFT scam-szűrés** indoklással, kézi felülírással.
 
 A program csak a publikus címet használja. Privát kulcsot vagy seed phrase-t nem kér, és
 tranzakciót nem tud indítani. Az adatok a saját gépeden, egy SQLite fájlban maradnak.
@@ -25,6 +28,7 @@ tranzakciót nem tud indítani. Az adatok a saját gépeden, egy SQLite fájlban
 
 - Python 3.8 vagy újabb. Telepíteni nem kell semmit, csak a szabványos könyvtárat használja.
 - Egy Alchemy API kulcs. Az ingyenes csomag elég.
+- Nem kötelező: egy OpenSea API kulcs az NFT-k floor árához és ajánlatához.
 
 ## API kulcs létrehozása
 
@@ -40,6 +44,14 @@ Az API kulcsot az Alchemy oldalán lehet létrehozni: <https://www.alchemy.com/>
 
 A kulcsot ne oszd meg senkivel és ne töltsd fel sehova. A program csak a helyi `.env`
 fájlból olvassa, és a hibaüzenetekből is kitakarja.
+
+### OpenSea kulcs (nem kötelező)
+
+Az NFT-k floor árához és a legjobb ajánlathoz kell. Az OpenSea fejlesztői portálján
+(<https://docs.opensea.io/>) kérj kulcsot; az űrlapon az **Intended use** mezőnél a
+**Display** (NFT-adatok megjelenítése az appban) a megfelelő. A kulcsot `OPENSEA_API_KEY=`
+néven írd a `.env` fájlba, a program újraindítása után él. Nélküle az NFT-k listája, a
+vételárak és a scam-szűrés névalapú része így is működik.
 
 ## Telepítés és indítás
 
@@ -73,7 +85,15 @@ a gép IP-címe és a `:8765`. Így a hálózaton bárki megnyithatja, jelszó n
 - **Tokenek, Scam-gyanús, NFT-k** külön lapon.
 - **Sorra kattintva** látszanak az érkezések tételenként. A tétel jobb szélén lévő gombbal
   átjelölheted ingyenesre vagy vásároltra; a kézi jelölést a frissítés nem írja felül.
-- **Scam-nek jelölöm / Nem scam:** a token kézzel áttehető a másik listába.
+- **Scam-nek jelölöm / Nem scam:** a token vagy NFT-kollekció kézzel áttehető a másik listába.
+- **NFT-k lap:** a kollekcióra kattintva látszanak a darabok. Az „ár hiányzik" jelölésű,
+  vásárolt darabnál a **Vételár megadása** gombbal dollárban pótolhatod az árat (a tétel alatti
+  `tx` hivatkozás az explorerre visz, ahol megnézheted, mennyit fizettél). Az „Ingyenes"
+  darabnál a **Fizettem érte** gombbal jelölheted, ha előre, másik címről fizetted ki. A kézi
+  ár megmarad frissítés után is; a **Kézi jelölés törlése** visszaáll az eredetire.
+  A **Csak a hiányos vételárúakra** gomb a pótolandókat szűri ki.
+- **Bekerülés összesen:** a megvett NFT-k vételárának összege; `*` jelzi, ha hiányzik belőle ár.
+  A „Floor a vételhez képest" a megvett darabok mostani floor értéke a vételárhoz mérve.
 - **Díj alatt:** az eladás becsült díja több, mint amennyit a token ér. A díj becslés:
   a lánc mostani gázára egy átlagos cserére számolva.
 - **Csengő:** megjelöli a tokent figyelésre. Értesítést a program még nem küld.
@@ -99,6 +119,7 @@ felvehetsz újat az Alchemy hálózatnevével.
 ## Honnan jönnek az adatok
 
 - **Alchemy:** egyenlegek, mozgások, mostani és régi árfolyamok.
+- **OpenSea** (nem kötelező): NFT-k floor ára és legjobb kollekciós ajánlata.
 - **DexScreener:** mostani ár ott, ahol az Alchemy nem ad (például a Monadon). Kulcs nem
   kell hozzá. A túl kis likviditású párok árát a program nem fogadja el.
 
@@ -112,6 +133,17 @@ felvehetsz újat az Alchemy hálózatnevével.
 - **Saját címről:** a feladó egy másik figyelt címed.
 - **Scam-gyanús:** link van a nevében, vagy nincs ára és kéretlenül érkezett, vagy
   csalogató a neve és nincs ára. Amiért fizettél, azt soha nem jelöli scamnek.
+
+### NFT-k
+
+- **Vásárolt:** ugyanabban a tranzakcióban pénz ment ki. **Csere:** NFT is kiment. **Ingyenes:**
+  semmi nem ment ki. **Saját címről:** a feladó egy másik figyelt címed.
+- **Scam-gyanús NFT:** az Alchemy jelzése, vagy link a névben. Ha az OpenSea már válaszolt és
+  nincs floor ára vagy ajánlata, akkor a csalogató név is számít, és az is, ha csupa ingyenes
+  érkezés mellett az OpenSea nem ismeri a szerződést, vagy 3+ darab jött egy tranzakcióban, vagy
+  névtelen a kollekció. Ami „vásárolt", „saját címről" jött vagy kézzel vásároltra állítottál,
+  az soha nem lesz automatikusan scam. A kézi jelölés mindennél erősebb. A gyanú oka látszik
+  a felületen.
 
 ## Amit még nem tud
 
@@ -130,6 +162,12 @@ felvehetsz újat az Alchemy hálózatnevével.
 - NFT-knél a vételárban nincs benne a tranzakciós díj; ha egy
   tranzakcióban több NFT mozgott, az összeg darabszám szerint oszlik el. Eladásnál a szerződésen
   belül kapott coin csak az Ethereumon, a Base-en és a Polygonon látszik.
+- Az NFT bélyegképet a böngésződ közvetlenül a kép szerveréről tölti be (csak `https://`
+  címről), így az IP-címed oda is eljut. Gyanús NFT-nél nem töltődik be kép.
+- Az ingyenes mintelés (nulla címről) nem különböztethető meg az airdroptól, mert a
+  tranzakció küldője nincs tárolva.
+- Ha egy vásárolt NFT dollárértéke hiányzik, az általában azt jelenti, hogy a vétel napjára
+  nincs árfolyam az adott coinhoz; ilyenkor a mennyiség látszik, a dollárérték kézzel pótolható.
 - A figyelő (csengő) egyelőre csak megjelöl, értesítést nem küld.
 
 Az értékek és díjak becslések, nem pénzügyi tanács. Eladás előtt mindig ellenőrizd az
@@ -144,7 +182,8 @@ aktuális árat és díjat ott, ahol a cserét végzed.
 | `web/index.html` | a felület |
 | `config.example.ini` | a beállítások mintája (láncok, keret) |
 | `.env.example` | a kulcs helyének mintája |
-| `test_fetch.py` | próbák |
+| `nft_probe.py` | NFT-próba: mit ad vissza az Alchemy és az OpenSea a címeidre |
+| `test_fetch.py`, `test_nft_probe.py` | próbák |
 
 A `.env`, a `config.ini` és a `tarca.sqlite3` a saját adataid; a `.gitignore` gondoskodik
 róla, hogy ne kerüljenek fel.
@@ -152,7 +191,7 @@ róla, hogy ne kerüljenek fel.
 ## Próbák
 
 ```
-python3 -m unittest -v test_fetch
+python3 -m unittest discover -v
 ```
 
 Hálózat és kulcs nélkül fut, szimulált válaszokkal.

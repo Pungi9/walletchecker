@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.9"
+VERSION = "0.10"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Becsült költség compute unitban (CU). A pontos fogyasztást az Alchemy
